@@ -111,3 +111,4 @@ jobs:
           bash tests/vzdump_retention_abort_test.sh
           bash tests/subshell_httpcode_test.sh
           bash tests/pipefail_sigpipe_test.sh
+          bash tests/hetzner_api_retry_test.sh
