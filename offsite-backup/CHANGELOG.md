@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.14.5 - 2026-12-09
+
+### Behoben
+- **Ein einzelner Serverfehler der Hetzner-API brach den ganzen Lauf ab.**
+  `check_offsite_token()` wertete jeden Status ausser 200 als endgueltig;
+  am 2026-12-09 kostete ein einmaliges HTTP 500 im Token-Check das
+  Wochen-Backup (`FEHLER: Token-Check HTTP 500`, Abbruch nach 11 s, Token
+  war gueltig). Voruebergehende Fehler (keine Antwort, 429, 5xx) werden
+  jetzt wiederholt: bis zu `HETZNER_API_RETRIES` Versuche (Standard 5) im
+  Abstand von `HETZNER_API_RETRY_SLEEP` Sekunden (Standard 60). 401/403/404
+  bleiben sofort endgueltig.
+- **Gleiche Luecke in `hetzner_api()`** (Snapshot-Liste, Action-Status):
+  idempotente Aufrufe (GET/HEAD/PUT/DELETE) werden ebenso wiederholt. POST
+  (Snapshot anlegen) bewusst nicht, weil ein 5xx den Snapshot trotzdem
+  angelegt haben kann und eine Wiederholung ein Duplikat erzeugte.
+- Abgedeckt durch `tests/hetzner_api_retry_test.sh` (nachgebildetes curl,
+  mit Kontroll-Negativ gegen die alte Form).
+
 ## 1.14.4 - 2026-11-04
 
 ### Behoben

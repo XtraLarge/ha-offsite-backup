@@ -16,6 +16,19 @@ VZDUMP_KEEP="${VZDUMP_KEEP:-10}"
 # unter "set -u" auch dann nicht abbricht, wenn die Funktion nie lief.
 HTTP_CODE="000"
 HTTP_BODY=""
+
+# Voruebergehende Fehler der Hetzner-API (keine Antwort, 429, 5xx) werden
+# wiederholt, statt den Lauf sofort abzubrechen (Vorfall 2026-12-09: ein
+# einzelnes HTTP 500 im Token-Check kostete das komplette Wochen-Backup).
+HETZNER_API_RETRIES="${HETZNER_API_RETRIES:-5}"
+HETZNER_API_RETRY_SLEEP="${HETZNER_API_RETRY_SLEEP:-60}"
+[[ "$HETZNER_API_RETRIES" =~ ^[1-9][0-9]*$ ]] || HETZNER_API_RETRIES=5
+[[ "$HETZNER_API_RETRY_SLEEP" =~ ^[0-9]+$ ]] || HETZNER_API_RETRY_SLEEP=60
+
+# Liefert 0, wenn der HTTP-Status ein voruebergehender Fehler ist.
+is_transient_http() {
+  [[ "$1" == "000" || "$1" == "429" || "$1" =~ ^5[0-9][0-9]$ ]]
+}
 USE_SSH_PASSWORD="${USE_SSH_PASSWORD:-0}"
 STATUS_INTERVAL=60
 RSYNC_MAX_RETRIES=5
@@ -71,16 +84,26 @@ ensure_packages() {
 
 check_offsite_token() {
   local token="$1" box_id="$2"
-  local out http
-  out="$(curl -sS -H "Authorization: Bearer $token" \
-        "https://api.hetzner.com/v1/storage_boxes/${box_id}" \
-        -w $'\n%{http_code}' || true)"
-  http="${out##*$'\n'}"
+  local out http attempt=1
+  while :; do
+    out="$(curl -sS -H "Authorization: Bearer $token" \
+          "https://api.hetzner.com/v1/storage_boxes/${box_id}" \
+          -w $'\n%{http_code}' || true)"
+    http="${out##*$'\n'}"
+    [[ "$http" =~ ^[0-9]{3}$ ]] || http="000"
+    if is_transient_http "$http" && (( attempt < HETZNER_API_RETRIES )); then
+      echo "WARN: Token-Check HTTP $http (Versuch $attempt/$HETZNER_API_RETRIES) - neuer Versuch in ${HETZNER_API_RETRY_SLEEP}s"
+      sleep "$HETZNER_API_RETRY_SLEEP"
+      attempt=$(( attempt + 1 ))
+      continue
+    fi
+    break
+  done
   case "$http" in
     200) echo "Offsite Token-Check: OK"; return 0 ;;
     401|403) echo "FEHLER: Offsite API Token ungültig (HTTP $http)"; return 1 ;;
     404) echo "FEHLER: Storage Box ID $box_id nicht gefunden"; return 1 ;;
-    *) echo "FEHLER: Token-Check HTTP $http"; return 1 ;;
+    *) echo "FEHLER: Token-Check HTTP $http (nach $attempt Versuchen)"; return 1 ;;
   esac
 }
 
@@ -406,7 +429,23 @@ prune_storagebox_snapshots() {
 #     hetzner_api GET "/pfad"            # danach $HTTP_CODE und $HTTP_BODY lesen
 #
 # Aufruf: hetzner_api <METHODE> <PFAD-SUFFIX> [JSON-BODY]
+# Wiederholt idempotente Aufrufe (GET/HEAD/PUT/DELETE) bei voruebergehenden
+# Fehlern. POST (Snapshot anlegen) wird NICHT wiederholt: ein 5xx kann den
+# Snapshot trotzdem angelegt haben, eine Wiederholung erzeugte dann ein Duplikat.
 hetzner_api() {
+  local method="$1" attempt=1
+  while :; do
+    _hetzner_api_once "$@"
+    case "$method" in GET|HEAD|PUT|DELETE) : ;; *) return 0 ;; esac
+    is_transient_http "$HTTP_CODE" || return 0
+    (( attempt < HETZNER_API_RETRIES )) || return 0
+    echo "$(date '+%F %T'): WARN: Hetzner-API $method HTTP $HTTP_CODE (Versuch $attempt/$HETZNER_API_RETRIES) - neuer Versuch in ${HETZNER_API_RETRY_SLEEP}s" >&2
+    sleep "$HETZNER_API_RETRY_SLEEP"
+    attempt=$(( attempt + 1 ))
+  done
+}
+
+_hetzner_api_once() {
   local method="$1" suffix="$2" reqbody="${3:-}"
   local url="https://api.hetzner.com/v1/storage_boxes${suffix}"
   local out
