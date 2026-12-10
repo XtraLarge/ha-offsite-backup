@@ -29,6 +29,59 @@ HETZNER_API_RETRY_SLEEP="${HETZNER_API_RETRY_SLEEP:-60}"
 is_transient_http() {
   [[ "$1" == "000" || "$1" == "429" || "$1" =~ ^5[0-9][0-9]$ ]]
 }
+
+# --- BackupPC-Sperre ----------------------------------------------------------
+# Kein Offsite-Lauf parallel zu BackupPC. Ein Snapshot mitten im
+# BackupPC_nightly ist nur crash-konsistent (Referenzzaehler/Pool halb
+# aktualisiert, vor einer Wiederherstellung waere BackupPC_fsck noetig), und
+# die Doppellast bremst beide Seiten massiv aus (Vorfall 2026-12-09/10:
+# Nightly 7 h 50 min statt 1,5-3 h, 45 statt 1 refCount-Fehler).
+# BackupPC-Prozesse sind auf dem ZFS-Host auch dann sichtbar, wenn BackupPC in
+# einem Container (LXC/Docker) laeuft. Laeuft BackupPC woanders, findet die
+# Pruefung nichts und blockiert nichts.
+BACKUPPC_GUARD="${BACKUPPC_GUARD:-1}"
+BACKUPPC_GUARD_WAIT="${BACKUPPC_GUARD_WAIT:-3600}"
+BACKUPPC_GUARD_POLL="${BACKUPPC_GUARD_POLL:-60}"
+[[ "$BACKUPPC_GUARD_WAIT" =~ ^[0-9]+$ ]] || BACKUPPC_GUARD_WAIT=3600
+[[ "$BACKUPPC_GUARD_POLL" =~ ^[1-9][0-9]*$ ]] || BACKUPPC_GUARD_POLL=60
+BACKUPPC_BUSY_RE='BackupPC_(dump|nightly|refCountUpdate|restore|archive)([[:space:]]|$)|rsync_bpc([[:space:]]|$)'
+# Eigener Exit-Code: api.py meldet ihn als "nicht gestartet", nicht als
+# Transferfehler (EX_TEMPFAIL).
+EXIT_BACKUPPC_BUSY=75
+
+# Gibt die aktiven BackupPC-Prozesse aus (leer = ruhig). Kein frueh
+# abbrechender Pipe-Leser (pipefail, siehe tests/pipefail_sigpipe_test.sh).
+backuppc_busy_list() {
+  pgrep -af -- "$BACKUPPC_BUSY_RE" 2>/dev/null || true
+}
+
+# Wartet bis zu BACKUPPC_GUARD_WAIT Sekunden, bis BackupPC ruhig ist.
+# Rueckgabe 0 = ruhig (Lauf darf starten), 1 = weiterhin aktiv.
+wait_for_backuppc_idle() {
+  if [[ "$BACKUPPC_GUARD" != "1" ]]; then
+    echo "$(date '+%F %T'): BackupPC-Sperre deaktiviert (BACKUPPC_GUARD=$BACKUPPC_GUARD)"
+    return 0
+  fi
+  local waited=0 busy
+  while :; do
+    busy="$(backuppc_busy_list)"
+    if [[ -z "$busy" ]]; then
+      echo "$(date '+%F %T'): BackupPC-Sperre: BackupPC ruhig (gewartet ${waited}s)"
+      return 0
+    fi
+    if (( waited >= BACKUPPC_GUARD_WAIT )); then
+      echo "$(date '+%F %T'): ABBRUCH: BackupPC nach ${waited}s weiterhin aktiv - kein Offsite-Lauf parallel zu BackupPC. Aktive Prozesse:"
+      printf '%s\n' "$busy" | cut -c1-160 | sed 's/^/  /'
+      return 1
+    fi
+    if (( waited == 0 )); then
+      echo "$(date '+%F %T'): BackupPC aktiv - warte bis zu ${BACKUPPC_GUARD_WAIT}s. Aktive Prozesse:"
+      printf '%s\n' "$busy" | cut -c1-160 | sed 's/^/  /'
+    fi
+    sleep "$BACKUPPC_GUARD_POLL"
+    waited=$(( waited + BACKUPPC_GUARD_POLL ))
+  done
+}
 USE_SSH_PASSWORD="${USE_SSH_PASSWORD:-0}"
 STATUS_INTERVAL=60
 RSYNC_MAX_RETRIES=5
@@ -122,6 +175,11 @@ readonly OFFSITE_TOKEN_LOCAL
 
 if [[ -z "$OFFSITE_TOKEN_LOCAL" ]]; then
   echo "FEHLER: Offsite Token fehlt"; exit 1
+fi
+
+# Erst starten, wenn BackupPC ruhig ist (siehe BackupPC-Sperre oben).
+if ! wait_for_backuppc_idle; then
+  exit "$EXIT_BACKUPPC_BUSY"
 fi
 
 run_rsync() {

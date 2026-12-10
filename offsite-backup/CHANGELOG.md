@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.14.6 - 2026-12-10
+
+### Behoben
+- **Offsite-Lauf konnte parallel zu BackupPC starten.** Nichts hinderte
+  einen manuellen Start oder eine automatische Wiederaufnahme daran, den
+  ZFS-Snapshot mitten im `BackupPC_nightly` anzulegen und stundenlang
+  parallel zu den Sicherungen zu lesen. Folge am 2026-12-09/10: nur
+  crash-konsistenter Stand eines halb aktualisierten Pools, Nightly 7 h 50 min
+  statt 1,5-3 h, refCount-Fehler, abgebrochene BackupPC-Sicherungen.
+- **Neu: BackupPC-Sperre** in `backup_nas.sh`, vor dem ersten Snapshot. Sind
+  auf dem ZFS-Host BackupPC-Prozesse aktiv (`BackupPC_dump`,
+  `BackupPC_nightly`, `BackupPC_refCountUpdate`, `BackupPC_restore`,
+  `BackupPC_archive`, `rsync_bpc` - auch aus einem Container heraus
+  sichtbar), wartet der Lauf bis `BACKUPPC_GUARD_WAIT` Sekunden (Standard
+  3600, Pruefung alle 60 s). Bleibt BackupPC aktiv, endet der Lauf mit
+  rc=75 ohne Snapshot; der Status nennt den Grund ("Nicht gestartet:
+  BackupPC aktiv"). Gilt fuer geplante, manuelle und wiederaufgenommene
+  Laeufe. Abschaltbar mit `BACKUPPC_GUARD=0`.
+- Abgedeckt durch `tests/backuppc_guard_test.sh` (nachgebildetes pgrep,
+  Mustertest gegen echte Kommandozeilen, Quellcode-Guard).
+
 ## 1.14.5 - 2026-12-09
 
 ### Behoben
