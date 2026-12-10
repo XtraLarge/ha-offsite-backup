@@ -44,6 +44,10 @@ BACKUPPC_GUARD_WAIT="${BACKUPPC_GUARD_WAIT:-3600}"
 BACKUPPC_GUARD_POLL="${BACKUPPC_GUARD_POLL:-60}"
 [[ "$BACKUPPC_GUARD_WAIT" =~ ^[0-9]+$ ]] || BACKUPPC_GUARD_WAIT=3600
 [[ "$BACKUPPC_GUARD_POLL" =~ ^[1-9][0-9]*$ ]] || BACKUPPC_GUARD_POLL=60
+# Der Waechter in api.py haelt einen Lauf fuer haengend, wenn run.log laenger
+# als STALL_SECS (1800 s) still ist, und beendet ihn. Deshalb schreibt die
+# Sperre bei JEDER Pruefung eine Zeile, und das Intervall ist hart begrenzt.
+(( BACKUPPC_GUARD_POLL <= 600 )) || BACKUPPC_GUARD_POLL=600
 BACKUPPC_BUSY_RE='BackupPC_(dump|nightly|refCountUpdate|restore|archive)([[:space:]]|$)|rsync_bpc([[:space:]]|$)'
 # Eigener Exit-Code: api.py meldet ihn als "nicht gestartet", nicht als
 # Transferfehler (EX_TEMPFAIL).
@@ -77,6 +81,9 @@ wait_for_backuppc_idle() {
     if (( waited == 0 )); then
       echo "$(date '+%F %T'): BackupPC aktiv - warte bis zu ${BACKUPPC_GUARD_WAIT}s. Aktive Prozesse:"
       printf '%s\n' "$busy" | cut -c1-160 | sed 's/^/  /'
+    else
+      # Lebenszeichen fuer den Haenger-Waechter (run.log darf nicht still sein).
+      echo "$(date '+%F %T'): BackupPC-Sperre: BackupPC weiter aktiv ($(grep -c . <<<"$busy") Prozesse), gewartet ${waited}s von ${BACKUPPC_GUARD_WAIT}s"
     fi
     sleep "$BACKUPPC_GUARD_POLL"
     waited=$(( waited + BACKUPPC_GUARD_POLL ))

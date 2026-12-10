@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.14.7 - 2026-12-10
+
+### Behoben
+- **BackupPC-Sperre aus 1.14.6 konnte vom Haenger-Waechter abgeschossen
+  werden** (Codex-Befund zu PR #15). Die Sperre wartet bis zu 3600 s, schrieb
+  dabei aber nur beim ersten Durchlauf ins `run.log`. Der Waechter in `api.py`
+  wertet ein `run.log`, das laenger als `STALL_SECS` (1800 s) still ist, als
+  Haenger, beendet den Lauf und startet ihn ggf. automatisch neu. Jetzt
+  schreibt jede Pruefung eine Lebenszeichen-Zeile, und das Pruefintervall ist
+  auf hoechstens 600 s begrenzt. Test `tests/backuppc_guard_test.sh` prueft
+  beides gegen `STALL_SECS` aus `api.py`.
+
 ## 1.14.6 - 2026-12-10
 
 ### Behoben
