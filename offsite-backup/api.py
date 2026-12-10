@@ -30,6 +30,7 @@ REMOTE_RUNDIR = "/dev/shm/offsite-backup"
 ABORT_MARKER = "/data/aborted-by-user"   # manueller Abbruch → kein Auto-Resume
 PERMANENT_FAIL_MARKER = "/data/permanent-fail"  # persistenter Stopp fuer Auto-Resume bei permanentem Fehlerbild (z.B. Offsite-Quota voll) – ueberlebt Container-Neustart/OOM
 PERMANENT_FAIL_MARKERS_TXT = ("disk quota exceeded", "quota exceeded", "no space left on device")
+BACKUPPC_BUSY_RC = "75"  # backup_nas.sh: BackupPC aktiv, Lauf nicht gestartet (BackupPC-Sperre)
 BACKUP_STARTED_MARKER = "/data/backup-started-at"  # ISO-Startzeit des AKTUELLEN Laufs (persistent, ueberlebt Neustart); Quelle fuer MQTT/status backup_started_at (#1627/#840)
 # Watchdog / Auto-Resume
 STALL_SECS = 1800           # run.log seit >30 min ohne Aktivität → hängend
@@ -573,6 +574,9 @@ def _finalize_from_nas():
             _mark_permanent_failure(f"Permanenter Offsite-Fehler (rc={ec}, z.B. Storagebox-Quota voll)")
             _write_final_status("failed", reason=f"Permanenter Fehler (Offsite-Quota o.ä., rc={ec}) – Auto-Resume gestoppt, manueller Eingriff nötig")
             log.error("Backup permanent fehlgeschlagen (rc=%s, Quota o.ä.) – Auto-Resume dauerhaft gestoppt (Marker gesetzt)", ec or "?")
+        elif ec == BACKUPPC_BUSY_RC:
+            _write_final_status("failed", reason="Nicht gestartet: BackupPC aktiv (Sicherung/Nightly) – kein Offsite-Lauf parallel zu BackupPC")
+            log.warning("Offsite-Lauf nicht gestartet: BackupPC aktiv (rc=%s) – status.json=failed", ec)
         else:
             _write_final_status("failed", reason=f"Offsite-Transfer fehlgeschlagen (rc={ec})")
             log.info("Backup auf NAS fehlgeschlagen (rc=%s) – status.json=failed", ec or "?")
