@@ -11,6 +11,9 @@ SCRIPT_DIR="/scripts"
 SECRETS_DIR="/data/secrets"
 LOG_FILE="/data/logs/backup.log"
 OPTIONS_FILE="/data/options.json"
+# Marker von api.py (gleiche Pfade wie ABORT_MARKER / PERMANENT_FAIL_MARKER dort).
+ABORT_MARKER_FILE="${ABORT_MARKER_FILE:-/data/aborted-by-user}"
+PERMANENT_FAIL_MARKER_FILE="${PERMANENT_FAIL_MARKER_FILE:-/data/permanent-fail}"
 
 SCREEN_NAME="offsite-backup"
 REMOTE_RUNDIR="/dev/shm/offsite-backup"
@@ -168,6 +171,18 @@ case "$launch_out" in
     ;;
   *__STARTED__*)
     echo "$(date '+%F %T'): screen-Session gestartet – verfolge Log."
+    # >>> marker-reset
+    # Geplanter Start (cron ruft dieses Skript direkt auf) = frische Absicht wie
+    # ein manueller Start: ein alter Abbruch- oder Permanent-Fehler-Marker gilt
+    # nicht mehr. Sonst wuerden Pause, Etappen-Fortsetzung und Auto-Resume fuer
+    # alle weiteren geplanten Laeufe stillgelegt bleiben. Starts ueber die API
+    # (manuell, Auto-Resume, Etappen-Fortsetzung) verwalten die Marker selbst
+    # und setzen OFFSITE_START_VIA_API=1.
+    if [[ "${OFFSITE_START_VIA_API:-0}" != "1" ]]; then
+      rm -f "$ABORT_MARKER_FILE" "$PERMANENT_FAIL_MARKER_FILE"
+      echo "$(date '+%F %T'): Geplanter Start – alte Abbruch-/Fehler-Marker zurückgesetzt."
+    fi
+    # <<< marker-reset
     ;;
   *)
     echo "$(date '+%F %T'): FEHLER: screen-Session konnte nicht gestartet werden."
