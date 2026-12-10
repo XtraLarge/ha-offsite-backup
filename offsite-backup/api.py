@@ -476,6 +476,18 @@ def trigger_backup(_auto=False):
 
 def abort_backup():
     if not is_backup_running():
+        if _catchup_pending():
+            # Pause im Etappen-Modus: kein Lauf aktiv, aber eine automatische
+            # Fortsetzung steht aus → diese beenden (wie ein Abbruch).
+            try:
+                with open(ABORT_MARKER, "w") as f:
+                    f.write(datetime.now(timezone.utc).isoformat())
+            except OSError:
+                pass
+            _clear_catchup()
+            _write_final_status("failed", reason="Etappen-Modus manuell beendet – Offsite-Lauf unvollständig")
+            log.info("Etappen-Modus manuell beendet (keine automatische Fortsetzung)")
+            return True, "Etappen-Modus beendet – keine automatische Fortsetzung"
         return False, "Kein Backup läuft"
     # Marker setzen: ein MANUELLER Abbruch darf nicht automatisch wiederaufgenommen
     # werden (im Gegensatz zu einem Crash/Hänger).
@@ -696,6 +708,7 @@ def _handle_stuck(cls):
         if _nas_run_shows_permanent_failure():
             log.error("Offsite-Backup hängt (%s) – PERMANENTES Fehlerbild (Quota o.ä.) erkannt; Auto-Resume gestoppt (Marker gesetzt)", cls)
             _mark_permanent_failure("Permanenter Offsite-Fehler (Quota o.ä.) bei Hänger erkannt")
+            _clear_catchup()
             _cleanup_nas_run()
             _write_final_status("failed", reason="Permanenter Fehler (Offsite-Quota o.ä.) – Auto-Resume gestoppt, manueller Eingriff nötig")
             _resume["next_at"] = -1.0
@@ -707,6 +720,7 @@ def _handle_stuck(cls):
         if _resume["attempts"] >= MAX_RESUME_ATTEMPTS:
             log.error("Auto-Resume: Max. Versuche (%d) erreicht – gebe auf", MAX_RESUME_ATTEMPTS)
             _resume["next_at"] = -1.0
+            _clear_catchup()   # aufgegeben → auch keine Etappen-Fortsetzung
             return
         _resume["next_at"] = now + RESUME_BACKOFF_SECS
         log.warning("Auto-Resume in %d min geplant (Versuch %d/%d)",
@@ -857,6 +871,11 @@ def _maybe_resume_catchup(now=None):
     if not _catchup_pending() or not _catchup_enabled():
         return False
     if os.path.exists(ABORT_MARKER) or os.path.exists(PERMANENT_FAIL_MARKER):
+        return False
+    # Eine Absturz-Wiederaufnahme ist geplant (>0) oder hat aufgegeben (<0):
+    # dann entscheidet allein diese (inkl. MAX_RESUME_ATTEMPTS), nicht der
+    # Etappen-Modus.
+    if _resume["next_at"] != 0.0:
         return False
     now = time.time() if now is None else now
     if now - _catchup["last_check"] < BUSY_CHECK_SECS:
@@ -2208,14 +2227,26 @@ async function loadStatus() {
       const prog = el('backup-progress-label');
       if (prog) prog.textContent = s.progress || '';
       const sb = el('start-btn'); if (sb) sb.style.display = 'none';
-      const ab = el('abort-btn'); if (ab) ab.style.display = 'inline-block';
+      const ab = el('abort-btn');
+      if (ab) { ab.style.display = 'inline-block'; ab.textContent = '■ Backup abbrechen'; }
     } else {
       badge.textContent = s.status || '\u2014';
       badge.className = statusBadgeClass(s.status);
       const row = el('backup-running-row');
       if (row) row.style.display = 'none';
       const sb = el('start-btn'); if (sb) sb.style.display = 'inline-block';
-      const ab = el('abort-btn'); if (ab) ab.style.display = 'none';
+      const ab = el('abort-btn');
+      if (ab) {
+        // Etappen-Modus pausiert: Fortsetzung steht aus und muss abbrechbar sein.
+        ab.style.display = s.catchup_pending ? 'inline-block' : 'none';
+        ab.textContent = s.catchup_pending ? '■ Etappen-Modus beenden' : '■ Backup abbrechen';
+      }
+      if (s.catchup_pending) {
+        badge.textContent = 'pausiert';
+        badge.title = s.progress || '';
+      } else {
+        badge.title = '';
+      }
     }
 
     el('nas-host').textContent = o.zfs_storage_host || '?';
@@ -2648,6 +2679,7 @@ class Handler(BaseHTTPRequestHandler):
             s["recovery_running"] = is_recovery_running()
             s["next_run"] = get_next_run()
             s["progress"] = get_progress()
+            s["catchup_pending"] = _catchup_pending() and _catchup_enabled()
             self._json(s)
         elif path == "/api/options":
             opts = read_options()
