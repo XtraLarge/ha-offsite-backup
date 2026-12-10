@@ -70,6 +70,7 @@ def reset():
         if os.path.exists(p):
             os.remove(p)
     api._catchup.update(idle_since=0.0, busy_hits=0, last_check=0.0)
+    api._resume.update(attempts=0, next_at=0.0)
     calls.update(stop=0, trigger=0, status=[])
     opts["auto_resume_backup"] = True
     probe["val"] = (0, False)
@@ -163,6 +164,46 @@ api.is_backup_running = lambda: True
 ok, _ = api.abort_backup()
 check(ok and not os.path.exists(api.CATCHUP_MARKER) and os.path.exists(api.ABORT_MARKER),
       "manueller Abbruch beendet den Etappen-Modus und setzt den Abbruch-Marker")
+
+# --- 4b) Abbruch in der Pause (Codex-Befund PR #17) ---------------------------
+reset()
+api._set_catchup("test")
+api.is_backup_running = lambda: False
+ok, msg = api.abort_backup()
+check(ok and not os.path.exists(api.CATCHUP_MARKER) and os.path.exists(api.ABORT_MARKER),
+      "Abbruch in der Pause (kein Lauf aktiv) beendet den Etappen-Modus")
+probe["val"] = (0, False)
+res = [api._maybe_resume_catchup(now=20000 + i * api.CATCHUP_IDLE_SECS) for i in range(3)]
+check(not any(res), "nach Abbruch in der Pause keine automatische Fortsetzung")
+reset()
+api.is_backup_running = lambda: False
+ok, _ = api.abort_backup()
+check(not ok, "Abbruch ohne Lauf und ohne Etappen-Modus meldet 'Kein Backup läuft'")
+src_api = open(os.path.join(HERE, "..", "offsite-backup", "api.py"), encoding="utf-8").read()
+check('s["catchup_pending"]' in src_api and "s.catchup_pending ? 'inline-block'" in src_api,
+      "Status-API liefert catchup_pending, Dashboard zeigt dann den Abbruch-Knopf")
+
+# --- 4c) Absturz-Limit gilt auch im Etappen-Modus (Codex-Befund PR #17) --------
+reset()
+api._set_catchup("test")
+api._resume["next_at"] = -1.0
+probe["val"] = (0, False)
+res = [api._maybe_resume_catchup(now=30000 + i * api.CATCHUP_IDLE_SECS) for i in range(3)]
+check(not any(res), "aufgegebene Absturz-Wiederaufnahme (-1) -> keine Etappen-Fortsetzung")
+reset()
+api._set_catchup("test")
+api._resume["next_at"] = 99999.0
+res = [api._maybe_resume_catchup(now=30000 + i * api.CATCHUP_IDLE_SECS) for i in range(3)]
+check(not any(res), "geplante Absturz-Wiederaufnahme hat Vorrang vor dem Etappen-Modus")
+reset()
+api._set_catchup("test")
+api._resume["attempts"] = api.MAX_RESUME_ATTEMPTS
+api._cleanup_nas_run = lambda: None
+api._write_status = lambda st: None
+api._nas_run_shows_permanent_failure = lambda: False
+api._handle_stuck("crashed")
+check(api._resume["next_at"] == -1.0 and not os.path.exists(api.CATCHUP_MARKER),
+      "Absturz-Limit erreicht -> Etappen-Modus wird beendet")
 
 # --- 5) Abschluss ---------------------------------------------------------------
 class R:

@@ -205,7 +205,7 @@ crash-konsistent, und die Doppellast bremst beide Seiten aus.
   Storage-Box-Snapshot entsteht erst nach einem vollständigen Lauf, bis dahin
   bleibt der letzte `Snap_…` der saubere Rückfallpunkt. Keine festen Uhrzeiten.
 - Nach dem Transfer (Hetzner-Snapshot, Retention) wird nicht mehr pausiert.
-- Ein **manueller Abbruch** beendet den Etappen-Modus. Zustand:
+- Ein **manueller Abbruch** beendet den Etappen-Modus, auch in der Pause (Knopf „Etappen-Modus beenden"). Gibt die Absturz-Wiederaufnahme nach 3 Versuchen auf, endet er ebenfalls. Zustand:
   `/data/catchup-pending`. Abschaltbar zusammen mit `auto_resume_backup: false`.
 
 ### Backup schlägt fehl: `error in libcrypto`

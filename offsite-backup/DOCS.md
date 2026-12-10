@@ -204,7 +204,7 @@ crash-consistent, and the double load slows down both sides.
   storage box snapshot is only created after a complete run, until then the last
   `Snap_…` stays the clean fallback. No fixed times.
 - After the transfer (Hetzner snapshot, retention) the run is no longer paused.
-- A **manual abort** ends stage mode. State: `/data/catchup-pending`. Disabled
+- A **manual abort** ends stage mode, also while paused (button "Etappen-Modus beenden"). It also ends when crash recovery gives up after 3 attempts. State: `/data/catchup-pending`. Disabled
   together with `auto_resume_backup: false`.
 
 ### Backup fails: `error in libcrypto`
