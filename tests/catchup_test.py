@@ -251,6 +251,41 @@ api._nas_ssh = lambda cmd, timeout=12: subprocess.run(["bash", "-s"], input=cmd,
 api._backuppc_probe = orig_probe
 check(api._backuppc_probe() == (3, False), "Shell-Abfrage liefert (3 Prozesse, Transfer offen)")
 
+# --- 6b) geplanter Start setzt alte Marker zurueck (Codex-Befund 3 PR #17) -----
+SH = os.path.join(HERE, "..", "offsite-backup", "scripts", "backup.sh")
+sh_src = open(SH, encoding="utf-8").read()
+blk = sh_src[sh_src.find("# >>> marker-reset"):sh_src.find("# <<< marker-reset")]
+check(bool(blk) and sh_src.find("*__STARTED__*)") < sh_src.find("# >>> marker-reset"),
+      "Marker-Reset steht im __STARTED__-Zweig von backup.sh")
+m_ab = re.search(r'ABORT_MARKER_FILE="\$\{ABORT_MARKER_FILE:-([^}]*)\}"', sh_src)
+m_pf = re.search(r'PERMANENT_FAIL_MARKER_FILE="\$\{PERMANENT_FAIL_MARKER_FILE:-([^}]*)\}"', sh_src)
+import importlib  # noqa: E402
+api_fresh = importlib.reload(api)
+check(m_ab and m_pf and m_ab.group(1) == api_fresh.ABORT_MARKER and m_pf.group(1) == api_fresh.PERMANENT_FAIL_MARKER,
+      "Marker-Pfade in backup.sh und api.py identisch")
+api = api_fresh
+
+
+def run_reset(via_api):
+    d = tempfile.mkdtemp()
+    ab, pf = os.path.join(d, "ab"), os.path.join(d, "pf")
+    open(ab, "w").close()
+    open(pf, "w").close()
+    env = dict(os.environ, ABORT_MARKER_FILE=ab, PERMANENT_FAIL_MARKER_FILE=pf)
+    if via_api:
+        env["OFFSITE_START_VIA_API"] = "1"
+    else:
+        env.pop("OFFSITE_START_VIA_API", None)
+    script = 'ABORT_MARKER_FILE="${ABORT_MARKER_FILE}"; PERMANENT_FAIL_MARKER_FILE="${PERMANENT_FAIL_MARKER_FILE}"\n' + blk
+    subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+    return os.path.exists(ab), os.path.exists(pf)
+
+
+check(run_reset(via_api=False) == (False, False), "geplanter Start (cron) entfernt Abbruch- und Permanent-Marker")
+check(run_reset(via_api=True) == (True, True), "Start ueber die API (Auto/Etappe) laesst die Marker stehen")
+check('"OFFSITE_START_VIA_API": "1"' in open(os.path.join(HERE, "..", "offsite-backup", "api.py"), encoding="utf-8").read(),
+      "api.py kennzeichnet seine Starts mit OFFSITE_START_VIA_API=1")
+
 # --- 7) Quellcode-Guards ----------------------------------------------------------
 src = open(NAS, encoding="utf-8").read()
 m = re.search(r"^BACKUPPC_BUSY_RE='([^']*)'$", src, re.M)

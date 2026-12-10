@@ -512,7 +512,11 @@ def _run_backup():
     # danach ueber die gesamte (laenger als backup.sh laufende) NAS-Laufdauer.
     _set_backup_started_marker()
     try:
-        _backup_proc = subprocess.Popen(["/scripts/backup.sh"])
+        # Kennzeichnet Starts ueber die API (manuell, Auto-Resume, Etappen-
+        # Fortsetzung): backup.sh setzt die Marker dann NICHT zurueck – das
+        # macht nur ein geplanter Start per cron.
+        _backup_proc = subprocess.Popen(["/scripts/backup.sh"],
+                                        env={**os.environ, "OFFSITE_START_VIA_API": "1"})
         _backup_proc.wait()
     finally:
         _backup_proc = None
