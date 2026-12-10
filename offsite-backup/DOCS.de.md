@@ -189,6 +189,25 @@ verwaiste `pre_rsync`-Snapshots gelöscht, RunDir entfernt) und nach 30 min
 Klick setzt den Marker `/data/aborted-by-user` und unterdrückt die Wiederaufnahme.
 Global abschaltbar über die Option `auto_resume_backup: false`.
 
+### Kein Lauf parallel zu BackupPC (BackupPC-Sperre und Etappen-Modus)
+Liegt BackupPC auf dem ZFS-Host (auch in einem Container), läuft der Offsite-Lauf
+nie gleichzeitig mit BackupPC. Ein Snapshot mitten im `BackupPC_nightly` wäre nur
+crash-konsistent, und die Doppellast bremst beide Seiten aus.
+- **Beim Start** prüft `backup_nas.sh`, ob BackupPC-Prozesse laufen
+  (`BackupPC_dump|nightly|refCountUpdate|restore|archive`, `rsync_bpc`), und
+  wartet bis zu 1 h. Bleibt BackupPC aktiv, endet der Lauf mit rc=75 ohne Snapshot.
+- **Während des Transfers** prüft das Add-on jede Minute. Ist BackupPC zweimal in
+  Folge aktiv, **pausiert** der Lauf (Aufräumen wie beim Abbruch, Snapshot wird
+  verworfen). Fortschrittsanzeige: „Pausiert (Etappe n) – wartet, bis BackupPC
+  ruhig ist".
+- **Fortsetzung**: Ist BackupPC danach 30 min ununterbrochen ruhig, startet die
+  nächste Etappe automatisch. rsync überträgt nur noch den Rest; der
+  Storage-Box-Snapshot entsteht erst nach einem vollständigen Lauf, bis dahin
+  bleibt der letzte `Snap_…` der saubere Rückfallpunkt. Keine festen Uhrzeiten.
+- Nach dem Transfer (Hetzner-Snapshot, Retention) wird nicht mehr pausiert.
+- Ein **manueller Abbruch** beendet den Etappen-Modus. Zustand:
+  `/data/catchup-pending`. Abschaltbar zusammen mit `auto_resume_backup: false`.
+
 ### Backup schlägt fehl: `error in libcrypto`
 SSH-Key ist beschädigt. Schlüssel neu generieren und in der HA-Konfiguration eintragen.
 
