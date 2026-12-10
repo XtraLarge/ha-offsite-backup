@@ -655,6 +655,14 @@ prune_vzdump_files() {
 # ein Fehler darin den Lauf nicht mehr abbricht.
 FINAL_RC=0
 
+# Ab hier ist der Transfer aller Quellen abgeschlossen. Der Etappen-Modus in
+# api.py pausiert einen Lauf nur VOR diesem Punkt (danach folgen nur noch
+# Hetzner-API-Schritte, die das NAS nicht belasten).
+echo "$(date '+%F %T'): Transfer aller Quellen abgeschlossen"
+if [[ -n "${RUNDIR:-}" && -d "${RUNDIR}" ]]; then
+  : > "${RUNDIR}/transfer_done"
+fi
+
 if ! prune_vzdump_files; then
   echo "$(date '+%F %T'): WARN: vzdump-Retention fehlgeschlagen - Lauf wird fortgesetzt"
 fi

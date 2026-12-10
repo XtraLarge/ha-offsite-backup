@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.15.0 - 2026-12-10
+
+### Neu
+- **Etappen-Modus: Offsite-Lauf richtet sich dynamisch nach BackupPC.** Der
+  Waechter in `api.py` prueft waehrend des Transfers jede Minute, ob auf dem
+  ZFS-Host BackupPC-Prozesse laufen (gleiches Muster wie die BackupPC-Sperre in
+  `backup_nas.sh`). Ist BackupPC zweimal in Folge aktiv, pausiert der Lauf:
+  NAS-Lauf beenden, Snapshot verwerfen, Status `failed` mit Grund
+  "Pausiert: BackupPC aktiv …", persistenter Marker `/data/catchup-pending`.
+  Ist BackupPC danach 30 min ununterbrochen ruhig, startet die naechste Etappe
+  automatisch; rsync uebertraegt nur den Rest. Keine festen Uhrzeiten.
+- Endet ein Lauf mit rc=75 (BackupPC beim Start aktiv), uebernimmt ebenfalls der
+  Etappen-Modus, statt bis zum naechsten Wochentermin zu warten.
+- `backup_nas.sh` markiert das Transferende (`transfer_done` im RunDir); danach
+  (Hetzner-Snapshot, Retention) wird nicht mehr pausiert.
+- Ein manueller Abbruch, ein vollstaendiger Lauf, ein echter Fehler oder ein
+  Permanent-Fehler beenden den Etappen-Modus. Abschaltbar zusammen mit
+  `auto_resume_backup: false`.
+- Test `tests/catchup_test.py` (Pause, Fortsetzung, Abbruch, Abschluss,
+  echte Shell-Abfrage, Muster-Gleichheit, Position des Transfer-Markers).
+
 ## 1.14.7 - 2026-12-10
 
 ### Behoben

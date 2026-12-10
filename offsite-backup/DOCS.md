@@ -188,6 +188,25 @@ backoff. Progress then shows "Hängt – Wiederaufnahme in ~N min (Versuch x/3)"
 **manual** abort click writes the marker `/data/aborted-by-user` and suppresses
 resume. Disable globally via the option `auto_resume_backup: false`.
 
+### Never in parallel with BackupPC (BackupPC guard and stage mode)
+If BackupPC runs on the ZFS host (also inside a container), the offsite run never
+overlaps with BackupPC. A snapshot taken during `BackupPC_nightly` is only
+crash-consistent, and the double load slows down both sides.
+- **At start** `backup_nas.sh` checks for BackupPC processes
+  (`BackupPC_dump|nightly|refCountUpdate|restore|archive`, `rsync_bpc`) and waits
+  up to 1 h. If BackupPC stays busy, the run ends with rc=75 without a snapshot.
+- **During the transfer** the add-on checks every minute. If BackupPC is busy on
+  two checks in a row, the run is **paused** (cleanup as on abort, the snapshot
+  is discarded). Progress shows "Pausiert (Etappe n) – wartet, bis BackupPC
+  ruhig ist".
+- **Continuation**: once BackupPC has been idle for 30 min without interruption,
+  the next stage starts automatically. rsync only transfers the remainder; the
+  storage box snapshot is only created after a complete run, until then the last
+  `Snap_…` stays the clean fallback. No fixed times.
+- After the transfer (Hetzner snapshot, retention) the run is no longer paused.
+- A **manual abort** ends stage mode. State: `/data/catchup-pending`. Disabled
+  together with `auto_resume_backup: false`.
+
 ### Backup fails: `error in libcrypto`
 The SSH key is corrupted. Regenerate the key and enter it in the HA configuration.
 

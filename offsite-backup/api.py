@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """HTTP-API und Web-Dashboard für das HA Offsite Backup Add-on."""
 import json
+import re
 from collections import deque
 import logging
 import os
@@ -28,6 +29,15 @@ OFFSITE_KEY = SECRETS_DIR + "/id_ed25519_offsite"
 SCREEN_NAME = "offsite-backup"
 REMOTE_RUNDIR = "/dev/shm/offsite-backup"
 ABORT_MARKER = "/data/aborted-by-user"   # manueller Abbruch → kein Auto-Resume
+# Etappen-Modus: Offsite-Lauf nur, solange BackupPC ruhig ist (dynamisch, keine
+# festen Uhrzeiten). Persistenter Marker = "Lauf noch nicht vollständig, wird
+# fortgesetzt, sobald BackupPC ruhig ist" – überlebt Container-Neustarts.
+CATCHUP_MARKER = "/data/catchup-pending"
+# Muss identisch zu BACKUPPC_BUSY_RE in scripts/backup_nas.sh sein (Test prüft das).
+BACKUPPC_BUSY_RE = r'BackupPC_(dump|nightly|refCountUpdate|restore|archive)([[:space:]]|$)|rsync_bpc([[:space:]]|$)'
+CATCHUP_IDLE_SECS = 1800    # BackupPC so lange ununterbrochen ruhig, bevor eine Etappe startet
+BUSY_CHECK_SECS = 60        # Prüfabstand (während des Laufs und beim Warten)
+PAUSE_CONFIRM_CHECKS = 2    # BackupPC muss bei so vielen Prüfungen in Folge aktiv sein
 PERMANENT_FAIL_MARKER = "/data/permanent-fail"  # persistenter Stopp fuer Auto-Resume bei permanentem Fehlerbild (z.B. Offsite-Quota voll) – ueberlebt Container-Neustart/OOM
 PERMANENT_FAIL_MARKERS_TXT = ("disk quota exceeded", "quota exceeded", "no space left on device")
 BACKUPPC_BUSY_RC = "75"  # backup_nas.sh: BackupPC aktiv, Lauf nicht gestartet (BackupPC-Sperre)
@@ -366,6 +376,12 @@ _progress_cache = {"ts": 0.0, "val": "Bereit"}
 def get_progress():
     cls = _nas_backup_state()["class"]
     if cls in ("idle", "unknown"):
+        if _catchup_pending() and _catchup_enabled():
+            d = _read_catchup()
+            if _catchup["idle_since"]:
+                mins = max(0, int((_catchup["idle_since"] + CATCHUP_IDLE_SECS - time.time()) / 60))
+                return f"Pausiert (Etappe {d.get('stages', 1)}) – BackupPC ruhig, Fortsetzung in ~{mins} min"
+            return f"Pausiert (Etappe {d.get('stages', 1)}) – wartet, bis BackupPC ruhig ist"
         return "Bereit"
     if cls == "finished":
         return "Wird abgeschlossen"
@@ -459,7 +475,6 @@ def trigger_backup(_auto=False):
 
 
 def abort_backup():
-    global _backup_proc
     if not is_backup_running():
         return False, "Kein Backup läuft"
     # Marker setzen: ein MANUELLER Abbruch darf nicht automatisch wiederaufgenommen
@@ -471,20 +486,10 @@ def abort_backup():
         pass
     _resume["attempts"] = 0
     _resume["next_at"] = 0.0
-    _cleanup_nas_run()
-    # Lokalen Launcher/Tail beenden (das eigentliche Backup lief auf der NAS).
-    proc = _backup_proc
-    if proc is not None and proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-    try:
-        os.unlink(BACKUP_LOCK)
-    except OSError:
-        pass
-    log.info("Backup manuell abgebrochen (kein Auto-Resume)")
+    _clear_catchup()   # manueller Abbruch beendet auch den Etappen-Modus
+    # NAS-Lauf + lokalen Launcher/Tail beenden (das Backup lief auf der NAS).
+    _stop_nas_run()
+    log.info("Backup manuell abgebrochen (kein Auto-Resume, kein Etappen-Modus)")
     return True, "Backup abgebrochen"
 
 
@@ -571,16 +576,25 @@ def _finalize_from_nas():
     if ec != "0":
         _archive_run_log("failed", ec, log_text)
         if _log_is_permanent_failure(log_text):
+            _clear_catchup()
             _mark_permanent_failure(f"Permanenter Offsite-Fehler (rc={ec}, z.B. Storagebox-Quota voll)")
             _write_final_status("failed", reason=f"Permanenter Fehler (Offsite-Quota o.ä., rc={ec}) – Auto-Resume gestoppt, manueller Eingriff nötig")
             log.error("Backup permanent fehlgeschlagen (rc=%s, Quota o.ä.) – Auto-Resume dauerhaft gestoppt (Marker gesetzt)", ec or "?")
         elif ec == BACKUPPC_BUSY_RC:
-            _write_final_status("failed", reason="Nicht gestartet: BackupPC aktiv (Sicherung/Nightly) – kein Offsite-Lauf parallel zu BackupPC")
+            if _catchup_enabled():
+                _set_catchup("BackupPC beim Start aktiv")
+                _write_final_status("failed", reason=_catchup_reason())
+            else:
+                _write_final_status("failed", reason="Nicht gestartet: BackupPC aktiv (Sicherung/Nightly) – kein Offsite-Lauf parallel zu BackupPC")
             log.warning("Offsite-Lauf nicht gestartet: BackupPC aktiv (rc=%s) – status.json=failed", ec)
         else:
+            _clear_catchup()   # echter Fehler: Etappen-Modus beenden, normal melden
             _write_final_status("failed", reason=f"Offsite-Transfer fehlgeschlagen (rc={ec})")
             log.info("Backup auf NAS fehlgeschlagen (rc=%s) – status.json=failed", ec or "?")
         return True
+
+    # Lauf vollständig → Etappen-Modus erledigt.
+    _clear_catchup()
 
     # Transfer ok. Der Erfolgsstatus wird NICHT mehr allein aus rc=0 abgeleitet,
     # sondern durch den Recovery-Smoke-Test bestimmt (Wissen #751): success NUR,
@@ -712,6 +726,165 @@ def _maybe_fire_resume():
         trigger_backup(_auto=True)
 
 
+# --- Etappen-Modus ------------------------------------------------------------
+# Offsite-Lauf und BackupPC dürfen nicht parallel laufen: ein Snapshot mitten im
+# BackupPC_nightly ist nur crash-konsistent, und die Doppellast bremst beide
+# Seiten massiv aus (Vorfall 2026-12-09/10). Statt fester Zeitfenster gilt:
+#  - Wird BackupPC während des Transfers aktiv, pausiert der Lauf (Aufräumen wie
+#    beim Abbruch, aber OHNE Abbruch-Marker) und der Etappen-Marker wird gesetzt.
+#  - Ist BackupPC danach CATCHUP_IDLE_SECS ununterbrochen ruhig, startet die
+#    nächste Etappe. rsync überträgt dann nur noch den Rest; der Storage-Box-
+#    Snapshot entsteht erst nach einem vollständigen Lauf.
+#  - Ein manueller Abbruch beendet den Etappen-Modus.
+# Abschaltbar gemeinsam mit auto_resume_backup.
+_catchup = {"idle_since": 0.0, "busy_hits": 0, "last_check": 0.0}
+
+_BUSY_SNIPPET = (
+    f"n=$(pgrep -fc -- '{BACKUPPC_BUSY_RE}' 2>/dev/null || true); "
+    f"t=0; [ -f '{REMOTE_RUNDIR}/transfer_done' ] && t=1; "
+    "printf 'busy=%s transfer_done=%s\\n' \"${n:-0}\" \"$t\""
+)
+
+
+def _backuppc_probe():
+    """(Zahl aktiver BackupPC-Prozesse, Transfer abgeschlossen?) vom ZFS-Host,
+    oder None, wenn nicht feststellbar (dann wird nichts entschieden)."""
+    r = _nas_ssh(_BUSY_SNIPPET)
+    if r is None:
+        return None
+    m = re.search(r"busy=(\d+) transfer_done=([01])", r.stdout or "")
+    if not m:
+        return None
+    return int(m.group(1)), m.group(2) == "1"
+
+
+def _catchup_enabled():
+    return _auto_resume_enabled()
+
+
+def _catchup_pending():
+    return os.path.exists(CATCHUP_MARKER)
+
+
+def _read_catchup():
+    try:
+        with open(CATCHUP_MARKER) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _set_catchup(cause):
+    d = _read_catchup()
+    d.setdefault("since", datetime.now(timezone.utc).isoformat())
+    d["stages"] = int(d.get("stages", 0)) + 1
+    d["last_cause"] = cause
+    d["last_at"] = datetime.now(timezone.utc).isoformat()
+    try:
+        with open(CATCHUP_MARKER, "w") as f:
+            json.dump(d, f)
+    except OSError as e:
+        log.warning("Etappen-Marker nicht schreibbar: %s", e)
+    _catchup.update(idle_since=0.0, busy_hits=0)
+    return d
+
+
+def _clear_catchup():
+    try:
+        os.unlink(CATCHUP_MARKER)
+    except OSError:
+        pass
+    _catchup.update(idle_since=0.0, busy_hits=0)
+
+
+def _catchup_reason():
+    d = _read_catchup()
+    mins = CATCHUP_IDLE_SECS // 60
+    return (f"Pausiert: BackupPC aktiv – Offsite-Lauf wird fortgesetzt, sobald BackupPC "
+            f"{mins} min ruhig ist (Etappe {d.get('stages', 1)}, offen seit {d.get('since', '?')[:16]})")
+
+
+def _stop_nas_run():
+    """Beendet den NAS-Lauf und den lokalen Launcher (gemeinsam für Abbruch und Pause)."""
+    global _backup_proc
+    _cleanup_nas_run()
+    proc = _backup_proc
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    try:
+        os.unlink(BACKUP_LOCK)
+    except OSError:
+        pass
+
+
+def _maybe_pause_for_backuppc(now=None):
+    """Während eines laufenden Transfers: pausieren, wenn BackupPC aktiv wird.
+    Rückgabe True, wenn pausiert wurde."""
+    if not _catchup_enabled() or os.path.exists(ABORT_MARKER):
+        return False
+    now = time.time() if now is None else now
+    if now - _catchup["last_check"] < BUSY_CHECK_SECS:
+        return False
+    _catchup["last_check"] = now
+    probe = _backuppc_probe()
+    if probe is None:
+        return False
+    busy, transfer_done = probe
+    if busy == 0 or transfer_done:
+        _catchup["busy_hits"] = 0
+        return False
+    _catchup["busy_hits"] += 1
+    if _catchup["busy_hits"] < PAUSE_CONFIRM_CHECKS:
+        return False
+    log.warning("Etappen-Modus: BackupPC aktiv (%d Prozesse) – pausiere Offsite-Lauf", busy)
+    tail = _nas_ssh(f"tail -n 400 '{REMOTE_RUNDIR}/run.log' 2>/dev/null", timeout=20)
+    _set_catchup("BackupPC während des Transfers aktiv geworden")
+    _stop_nas_run()
+    if tail is not None and tail.stdout:
+        _archive_run_log("paused", BACKUPPC_BUSY_RC, tail.stdout)
+    _write_final_status("failed", reason=_catchup_reason())
+    _state_cache["ts"] = 0.0
+    return True
+
+
+def _maybe_resume_catchup(now=None):
+    """Im Leerlauf: nächste Etappe starten, sobald BackupPC lange genug ruhig ist.
+    Rückgabe True, wenn gestartet wurde."""
+    if not _catchup_pending() or not _catchup_enabled():
+        return False
+    if os.path.exists(ABORT_MARKER) or os.path.exists(PERMANENT_FAIL_MARKER):
+        return False
+    now = time.time() if now is None else now
+    if now - _catchup["last_check"] < BUSY_CHECK_SECS:
+        return False
+    _catchup["last_check"] = now
+    probe = _backuppc_probe()
+    if probe is None:
+        return False
+    busy, _ = probe
+    if busy > 0:
+        if _catchup["idle_since"]:
+            log.info("Etappen-Modus: BackupPC wieder aktiv – Ruhezeit beginnt neu")
+        _catchup["idle_since"] = 0.0
+        return False
+    if not _catchup["idle_since"]:
+        _catchup["idle_since"] = now
+        log.info("Etappen-Modus: BackupPC ruhig – nächste Etappe in %d min, falls es ruhig bleibt",
+                 CATCHUP_IDLE_SECS // 60)
+        return False
+    if now - _catchup["idle_since"] < CATCHUP_IDLE_SECS:
+        return False
+    _catchup["idle_since"] = 0.0
+    log.warning("Etappen-Modus: BackupPC seit %d min ruhig – setze Offsite-Lauf fort (Etappe %s)",
+                CATCHUP_IDLE_SECS // 60, _read_catchup().get("stages", "?"))
+    ok, msg = trigger_backup(_auto=True)
+    return ok
+
+
 def _nas_watch_loop():
     """Zustandsmaschine über die NAS-Sonde: finalisiert beendete Läufe (auch ohne
     lebenden Launcher → Container-Neustart-Resilienz), erkennt Hänger/Crashes und
@@ -729,10 +902,12 @@ def _nas_watch_loop():
                     _resume["next_at"] = 0.0
             elif cls == "running":
                 _resume["next_at"] = 0.0   # echte Aktivität → keine Wiederaufnahme nötig
+                _maybe_pause_for_backuppc()  # Etappen-Modus: BackupPC aktiv → pausieren
             elif cls in ("stalled", "crashed"):
                 _handle_stuck(cls)
             elif cls == "idle":
                 _maybe_fire_resume()   # geplante Wiederaufnahme nach Cleanup auslösen
+                _maybe_resume_catchup()  # Etappen-Modus: fortsetzen, sobald BackupPC ruhig
             # unknown → nichts tun
         except Exception as e:
             log.warning("NAS-Watch Fehler: %s", e)
