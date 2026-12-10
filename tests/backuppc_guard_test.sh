@@ -14,6 +14,7 @@
 #   3. dauerhaft aktiv                      -> Rueckgabe 1 (Lauf startet nicht)
 #   4. BACKUPPC_GUARD=0                     -> Sperre aus, Lauf startet
 #   5. MUSTER: trifft BackupPC-Prozesse, aber nicht das eigene rsync des Add-ons
+#   4b. LEBENSZEICHEN: jede Pruefung schreibt eine Zeile, Intervall < STALL_SECS/2
 #   6. QUELLCODE-GUARD: Sperre steht vor dem ersten "zfs snapshot", Exit-Code 75
 #      wird in api.py als eigener Grund gemeldet
 set -uo pipefail
@@ -79,6 +80,26 @@ run_case "ruhig"              "idle" "" RUN 1
 run_case "aktiv, dann ruhig"  "/usr/bin/perl /usr/local/BackupPC/bin/BackupPC_nightly -m -P 12 0 127|idle" "" RUN 2
 run_case "dauerhaft aktiv"    "/usr/local/bin/rsync_bpc --bpc-top-dir /data/backuppc" "" SKIP 4
 run_case "Sperre aus"         "/usr/bin/perl /usr/local/BackupPC/bin/BackupPC_dump host1" "BACKUPPC_GUARD=0" RUN 0
+
+# 4b. LEBENSZEICHEN: bei dauerhaft aktivem BackupPC schreibt jede Pruefung eine
+# Zeile (sonst haelt der Waechter in api.py den Lauf nach STALL_SECS fuer
+# haengend und beendet ihn - Codex-Befund PR #15).
+printf '%s\n' "/usr/bin/perl /usr/local/BackupPC/bin/BackupPC_dump host1" > "$WORK/seq"; rm -f "$WORK/calls"
+hb="$(STUB_DIR="$WORK" PATH="$WORK:$PATH" bash -c "set -euo pipefail; source '$LIB'; wait_for_backuppc_idle || true" 2>/dev/null | grep -c 'weiter aktiv' || true)"
+if [[ "$hb" == "2" ]]; then
+  echo "OK   [lebenszeichen] eine Zeile je Pruefung waehrend des Wartens ($hb)"
+else
+  echo "FAIL [lebenszeichen] erwartet 2 Lebenszeichen-Zeilen, erhalten '$hb'"
+  fails=$(( fails + 1 ))
+fi
+stall="$(grep -m1 -oE '^STALL_SECS = [0-9]+' "$API" | grep -oE '[0-9]+$' || true)"
+maxpoll="$(grep -m1 -oE 'BACKUPPC_GUARD_POLL <= [0-9]+' "$TARGET" | grep -oE '[0-9]+$' || true)"
+if [[ -n "$stall" && -n "$maxpoll" ]] && (( maxpoll * 2 <= stall )); then
+  echo "OK   [lebenszeichen] Pruefintervall max ${maxpoll}s, Waechter-Schwelle ${stall}s"
+else
+  echo "FAIL [lebenszeichen] Pruefintervall (${maxpoll:-?}s) nicht deutlich unter STALL_SECS (${stall:-?}s) begrenzt"
+  fails=$(( fails + 1 ))
+fi
 
 # 5. Muster gegen echte Kommandozeilen
 eval "$RE_LINE"
