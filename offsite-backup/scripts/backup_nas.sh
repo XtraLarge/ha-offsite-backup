@@ -283,10 +283,19 @@ run_rsync_parallel() {
   local rc_dir; rc_dir="$(mktemp -d)"
   local shard
   for shard in "${shards[@]}"; do
+    # Fortsetzung: in einer frueheren Etappe auf demselben Snapshot fertig
+    # gewordene Teile nicht erneut abgleichen (Zeile zaehlt fuer den Fortschritt).
+    if [[ -n "${RESUME_SRC_KEY:-}" ]] && resume_is_done "shard:$RESUME_SRC_KEY" "$shard"; then
+      echo "$(date '+%F %T'): Shard fertig: $shard (aus früherer Etappe)"
+      continue
+    fi
     while (( $(jobs -rp | wc -l) >= jobs )); do wait -n 2>/dev/null || wait; done
     (
       if RSYNC_SSH="$SSH_CMD_NOCTL" run_rsync "$src_root/$shard/" "${remote}:${dst_path}/$shard/"; then
         echo "$(date '+%F %T'): Shard fertig: $shard"
+        if [[ -n "${RESUME_SRC_KEY:-}" ]]; then
+          resume_mark_done "shard:$RESUME_SRC_KEY" "$shard"
+        fi
       else
         : > "$rc_dir/fail.$BASHPID"
       fi
@@ -315,6 +324,117 @@ zfs_destroy_retry() {
   done
   echo "$(date '+%F %T'): Snapshot noch busy – deferred destroy: $snap"
   run_root zfs destroy -d "$snap"
+}
+
+# --- Fortsetzung auf demselben Snapshot -----------------------------------------
+# Wird ein Lauf pausiert (Etappen-Modus, BackupPC aktiv) oder stuerzt er ab,
+# bleiben der ZFS-Snapshot und eine Merkliste der fertigen Teile auf der NAS.
+# Die naechste Etappe arbeitet auf DEMSELBEN Snapshot weiter und uebertraegt nur
+# noch die offenen Teile. Fertige Teile sind sicher aktuell: ihre Quelle (der
+# Snapshot) aendert sich nicht, und auf der Box schreibt nur dieser Lauf.
+# Ergebnis: ein einheitlicher Stand ueber alle Etappen, ohne Vergleich von vorn.
+# Verworfen wird der Stand, wenn er aelter als RESUME_MAX_AGE ist, die Quellen
+# geaendert wurden oder ein benoetigter Snapshot fehlt (und vom Add-on bei
+# manuellem Abbruch bzw. endgueltigem Aufgeben). Live-Quellen (ohne Snapshot)
+# werden in jeder Etappe neu abgeglichen.
+RESUME_DIR="${OFFSITE_RESUME_DIR:-/var/lib/offsite-backup}"
+RESUME_MAX_AGE="${RESUME_MAX_AGE:-518400}"   # 6 Tage (unter dem Wochenrhythmus)
+[[ "$RESUME_MAX_AGE" =~ ^[0-9]+$ ]] || RESUME_MAX_AGE=518400
+RESUME=0
+
+# Identitaet eines Fortsetzungsstands: Quellen UND Ziel. Aendert sich eines davon
+# (z. B. anderer Storage-Box-Host oder -Pfad), gilt die Merkliste nicht mehr –
+# sonst wuerden Teile uebersprungen, die nie am neuen Ziel angekommen sind.
+resume_sources_hash() {
+  printf '%s\n%s@%s:%s:%s\n' "$SOURCES_JSON" "${OFFSITE_USER:-}" "${OFFSITE_HOST:-}" \
+    "${OFFSITE_PORT:-}" "${OFFSITE_PATH:-}" | sha256sum | cut -d' ' -f1
+}
+
+# Exakter Zeilenvergleich (kein Praefix: "cpool/1" != "cpool/10").
+resume_is_done() {
+  [[ -f "$RESUME_DIR/done" ]] && grep -qxF -- "$1|$2" "$RESUME_DIR/done"
+}
+
+resume_mark_done() {
+  printf '%s|%s\n' "$1" "$2" >> "$RESUME_DIR/done"
+}
+
+resume_done_count() {
+  if [[ -f "$RESUME_DIR/done" ]]; then
+    grep -c . "$RESUME_DIR/done" || true
+  else
+    echo 0
+  fi
+}
+
+# 0, wenn noch eine NICHT fertige Snapshot-Quelle dasselbe Dataset nutzt
+# (dann darf der gemeinsame Snapshot noch nicht geloescht werden).
+snapshot_still_needed() {
+  local want="$1" ds dest
+  while IFS=$'\t' read -r ds dest; do
+    [[ "$ds" == "$want" ]] || continue
+    if ! resume_is_done "src" "$dest"; then return 0; fi
+  done < <(jq -r '.[] | select(.snapshot==true) | [(.dataset // ""), .dest] | @tsv' <<<"$SOURCES_JSON")
+  return 1
+}
+
+resume_finish() {
+  rm -f "$RESUME_DIR/state" "$RESUME_DIR/done"
+}
+
+# Stellt RESUME_DIR fuer den SSH-User beschreibbar bereit (bei Nicht-root-User
+# per run_root anlegen und uebereignen). Klappt das nicht, laeuft der Lauf
+# trotzdem – nur ohne Fortsetzung (temporaeres Verzeichnis, kein Abbruch).
+resume_prepare_dir() {
+  if [[ ! -d "$RESUME_DIR" ]]; then
+    mkdir -p "$RESUME_DIR" 2>/dev/null || run_root mkdir -p "$RESUME_DIR" 2>/dev/null || true
+  fi
+  if [[ -d "$RESUME_DIR" && ! -w "$RESUME_DIR" ]]; then
+    run_root chown "$(id -u):$(id -g)" "$RESUME_DIR" 2>/dev/null || true
+  fi
+  if [[ ! -d "$RESUME_DIR" || ! -w "$RESUME_DIR" ]]; then
+    echo "$(date '+%F %T'): WARN: $RESUME_DIR nicht beschreibbar – Lauf ohne Fortsetzungsmöglichkeit"
+    RESUME_DIR="$(mktemp -d)"
+  fi
+}
+
+# Setzt SNAP_TS und RESUME (1 = Fortsetzung, 0 = neuer Stand).
+resume_init() {
+  local state_file ts="" created="" hash="" now snap_missing=0 ds dest snap_list
+  resume_prepare_dir
+  state_file="$RESUME_DIR/state"
+  if [[ -f "$state_file" ]]; then
+    ts="$(sed -n 's/^snap_ts=//p' "$state_file")"
+    created="$(sed -n 's/^created=//p' "$state_file")"
+    hash="$(sed -n 's/^sources=//p' "$state_file")"
+    now="$(date +%s)"
+    if [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}$ && "$created" =~ ^[0-9]+$ ]] \
+       && (( now - created <= RESUME_MAX_AGE )) && [[ "$hash" == "$(resume_sources_hash)" ]]; then
+      # Liste zuerst vollstaendig holen: scheitert jq, gilt der Stand als NICHT
+      # fortsetzbar (sonst wuerde eine leere Liste "nichts fehlt" bedeuten).
+      if ! snap_list="$(jq -r '.[] | select(.snapshot==true) | [(.dataset // ""), .dest] | @tsv' <<<"$SOURCES_JSON")"; then
+        snap_missing=1
+      fi
+      while IFS=$'\t' read -r ds dest; do
+        [[ -z "$ds" ]] && continue
+        if resume_is_done "src" "$dest"; then continue; fi
+        run_root zfs list -H -o name "${ds}@${SNAPSHOT_PREFIX}_${ts}" >/dev/null 2>&1 || snap_missing=1
+      done <<<"$snap_list"
+      if (( snap_missing == 0 )); then
+        SNAP_TS="$ts"
+        RESUME=1
+        echo "$(date '+%F %T'): Fortsetzung auf Snapshot-Stand $ts ($(resume_done_count) Teile bereits übertragen)"
+        return 0
+      fi
+      echo "$(date '+%F %T'): Fortsetzungsstand $ts verworfen (Snapshot fehlt) – neuer Stand"
+    else
+      echo "$(date '+%F %T'): Fortsetzungsstand verworfen (zu alt, Quellen geändert oder ungültig) – neuer Stand"
+    fi
+  fi
+  SNAP_TS="$(date +%F_%H-%M-%S)"
+  RESUME=0
+  printf 'snap_ts=%s\ncreated=%s\nsources=%s\n' "$SNAP_TS" "$(date +%s)" "$(resume_sources_hash)" > "$state_file"
+  : > "$RESUME_DIR/done"
 }
 
 # Verwaiste rsync/ssh-Prozesse früherer Läufe beenden. Wenn die SSH-Pipe vom
@@ -376,7 +496,12 @@ fi
 
 kill_stale_backup_procs
 
-# Verwaiste Snapshots (vorheriger Lauf) je Snapshot-Dataset aufräumen.
+# Fortsetzung pruefen (setzt SNAP_TS/RESUME) – VOR dem Aufraeumen, damit der
+# Snapshot eines fortsetzbaren Laufs nicht weggeraeumt wird.
+resume_init
+
+# Verwaiste Snapshots (vorheriger Lauf) je Snapshot-Dataset aufräumen –
+# ausser dem Snapshot, auf dem fortgesetzt wird.
 mapfile -t SNAP_DATASETS < <(jq -r '.[] | select(.snapshot==true) | .dataset // empty' <<<"$SOURCES_JSON" | sort -u)
 for ds in "${SNAP_DATASETS[@]}"; do
   [[ -z "$ds" ]] && continue
@@ -390,12 +515,30 @@ for ds in "${SNAP_DATASETS[@]}"; do
       | grep -E "^${ds}@${SNAPSHOT_PREFIX}" || true; } \
   | while IFS= read -r snap; do
       [[ -z "$snap" ]] && continue
+      if (( RESUME == 1 )) && [[ "$snap" == "${ds}@${SNAPSHOT_PREFIX}_${SNAP_TS}" ]]; then
+        echo "$(date '+%F %T'): Behalte Snapshot für die Fortsetzung: $snap"
+        continue
+      fi
       zfs_destroy_retry "$snap"
     done
 done
 
-# Gemeinsamer Zeitstempel für alle Snapshots dieses Laufs.
-SNAP_TS="$(date +%F_%H-%M-%S)"
+# SNAP_TS (gemeinsamer Zeitstempel aller Snapshots dieses Laufs) setzt resume_init.
+
+# Alle benoetigten Snapshots VOR dem ersten Transfer anlegen: ein gemeinsamer
+# Zeitpunkt fuer alle Quellen, und eine Pause waehrend einer frueheren Quelle
+# verwirft den Fortsetzungsstand nicht, weil spaetere Quellen ihren Snapshot
+# schon haben (resume_init verlangt die Snapshots aller offenen Quellen).
+while IFS=$'\t' read -r ds dest; do
+  [[ -z "$ds" ]] && continue
+  if resume_is_done "src" "$dest"; then continue; fi
+  if run_root zfs list -H -o name "${ds}@${SNAPSHOT_PREFIX}_${SNAP_TS}" >/dev/null 2>&1; then
+    echo "$(date '+%F %T'): Snapshot weiterverwenden (Fortsetzung): ${ds}@${SNAPSHOT_PREFIX}_${SNAP_TS}"
+  else
+    echo "$(date '+%F %T'): Snapshot erstellen: ${ds}@${SNAPSHOT_PREFIX}_${SNAP_TS}"
+    run_root zfs snapshot "${ds}@${SNAPSHOT_PREFIX}_${SNAP_TS}"
+  fi
+done < <(jq -r '.[] | select(.snapshot==true) | [(.dataset // ""), .dest] | @tsv' <<<"$SOURCES_JSON")
 
 NUM_SRC="$(jq 'length' <<<"$SOURCES_JSON")"
 for ((i=0; i<NUM_SRC; i++)); do
@@ -410,17 +553,29 @@ for ((i=0; i<NUM_SRC; i++)); do
 
   if [[ "$S_SNAP" == "true" ]]; then
     [[ -z "$S_DATASET" ]] && { echo "$(date '+%F %T'): FEHLER: snapshot=true ohne dataset (dest=$S_DEST)"; exit 1; }
+    if resume_is_done "src" "$S_DEST"; then
+      echo "$(date '+%F %T'): Quelle bereits in früherer Etappe übertragen – übersprungen"
+      continue
+    fi
     SNAP="${SNAPSHOT_PREFIX}_${SNAP_TS}"
     MP="$(zfs get -H -o value mountpoint "$S_DATASET")"
-    echo "$(date '+%F %T'): Snapshot erstellen: ${S_DATASET}@${SNAP}"
-    run_root zfs snapshot "${S_DATASET}@${SNAP}"
+    # Snapshot wurde vor der Schleife angelegt bzw. wird weiterverwendet.
+    if ! run_root zfs list -H -o name "${S_DATASET}@${SNAP}" >/dev/null 2>&1; then
+      echo "$(date '+%F %T'): FEHLER: Snapshot ${S_DATASET}@${SNAP} fehlt"
+      exit 1
+    fi
     if [[ "$S_PAR" == "true" ]]; then
-      run_rsync_parallel "$MP/.zfs/snapshot/$SNAP/" "$DST_REMOTE"
+      RESUME_SRC_KEY="$S_DEST" run_rsync_parallel "$MP/.zfs/snapshot/$SNAP/" "$DST_REMOTE"
     else
       run_rsync "$MP/.zfs/snapshot/$SNAP/" "${OFFSITE_USER}@${OFFSITE_HOST}:${DST_REMOTE%/}/"
     fi
-    echo "$(date '+%F %T'): Snapshot löschen: ${S_DATASET}@${SNAP}"
-    zfs_destroy_retry "${S_DATASET}@${SNAP}"
+    resume_mark_done "src" "$S_DEST"
+    if snapshot_still_needed "$S_DATASET"; then
+      echo "$(date '+%F %T'): Snapshot bleibt für weitere Quellen desselben Datasets: ${S_DATASET}@${SNAP}"
+    else
+      echo "$(date '+%F %T'): Snapshot löschen: ${S_DATASET}@${SNAP}"
+      zfs_destroy_retry "${S_DATASET}@${SNAP}"
+    fi
   else
     [[ -z "$S_PATH" ]] && { echo "$(date '+%F %T'): FEHLER: live-Quelle ohne path (dest=$S_DEST)"; exit 1; }
     if [[ -d "$S_PATH" ]]; then
@@ -675,6 +830,9 @@ fi
 reset_ssh_master
 
 if (( FINAL_RC == 0 )); then
+  # Vollstaendig durch: Fortsetzungsstand verwerfen. Bei einem Fehler bleibt er
+  # (begrenzt durch RESUME_MAX_AGE), damit ein erneuter Versuch nicht von vorn beginnt.
+  resume_finish
   echo "$(date '+%F %T'): Fertig."
 else
   echo "$(date '+%F %T'): Fertig - MIT FEHLERN (rc=$FINAL_RC)"

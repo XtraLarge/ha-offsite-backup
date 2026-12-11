@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.16.0 - 2026-12-11
+
+### Neu
+- **Fortsetzung auf demselben Snapshot.** Im Etappen-Modus (1.15.0) verwarf
+  jede Pause den ZFS-Snapshot, und die naechste Etappe musste alle Pool-Teile
+  von vorn vergleichen (2026-12-11: Etappe 2 lief 13 min und uebertrug keine
+  einzige Datei). Jetzt bleiben bei Pause und geplanter Absturz-Wiederaufnahme
+  der Snapshot und eine Merkliste der fertigen Teile auf dem ZFS-Host
+  (`/var/lib/offsite-backup`). Die naechste Etappe arbeitet auf demselben
+  Snapshot weiter und uebertraegt nur noch die offenen Teile - ein
+  einheitlicher Stand ueber alle Etappen.
+- Verworfen wird der Stand bei manuellem Abbruch, wenn die Absturz-
+  Wiederaufnahme aufgibt, wenn er aelter als 6 Tage ist (`RESUME_MAX_AGE`),
+  wenn sich die Quellen geaendert haben oder ein benoetigter Snapshot fehlt.
+  Scheitert die Auswertung der Quellen (jq), wird sicherheitshalber neu
+  begonnen. Nach erfolgreichem Abschluss wird der Stand geloescht.
+- Fertige Teile zaehlen im Fortschritt mit ("Shard fertig: … (aus frueherer
+  Etappe)").
+- Test `tests/resume_snapshot_test.sh` (nachgebildetes zfs: Fortsetzung,
+  Verwerfen, Fail-safe bei jq-Fehler, exakte Merkliste, Quellcode-Guards) und
+  Erweiterung von `tests/catchup_test.py` (Aufraeumen behalten/verwerfen).
+
 ## 1.15.0 - 2026-12-10
 
 ### Neu
