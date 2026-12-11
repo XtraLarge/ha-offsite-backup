@@ -63,13 +63,15 @@ chmod +x "$WORK/zfs"
 
 SRC_A='[{"dataset":"ZPool/BackupPC","path":"","dest":"ZPool/BackupPC","snapshot":true,"parallel":true},{"dataset":"","path":"/x","dest":"x","snapshot":false,"parallel":false}]'
 SRC_B='[{"dataset":"ZPool/BackupPC","path":"","dest":"ZPool/BackupPC","snapshot":true,"parallel":true}]'
+SRC_2='[{"dataset":"ZPool/A","path":"","dest":"A","snapshot":true,"parallel":true},{"dataset":"ZPool/B","path":"","dest":"B","snapshot":true,"parallel":false}]'
 
 run() { # SOURCES_JSON snippet -> stdout
   STUB_DIR="$WORK" PATH="$WORK:$PATH" SOURCES_JSON="$1" RESUME_DIR="$WORK/state" \
+    OFFSITE_USER="${T_USER:-u1}" OFFSITE_HOST="${T_HOST:-box.example}" OFFSITE_PORT=23 OFFSITE_PATH="${T_PATH:-/home}" \
     bash -c "set -euo pipefail; source '$LIB'; $2" 2>&1
 }
 
-hash_of() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+hash_of() { printf '%s\n%s@%s:%s:%s\n' "$1" u1 box.example 23 /home | sha256sum | cut -d' ' -f1; }
 write_state() { # ts created sources
   mkdir -p "$WORK/state"
   printf 'snap_ts=%s\ncreated=%s\nsources=%s\n' "$1" "$2" "$(hash_of "$3")" > "$WORK/state/state"
@@ -120,6 +122,29 @@ out="$(STUB_DIR="$WORK" PATH="$WORK/jqfail:$WORK:$PATH" SOURCES_JSON="$SRC_A" RE
   bash -c "set -euo pipefail; source '$LIB'; resume_init >/dev/null; echo R=\$RESUME" 2>&1)"
 [[ "$out" == "R=0" ]] && ok jq-fehler "scheitert jq, wird nicht fortgesetzt (Fail-safe)" || bad jq-fehler "erhalten '$out'"
 
+# 5b) Ziel geaendert (Codex-Befund P1 PR #18) -> verworfen.
+#     Stand wird vom Code selbst angelegt; danach aendert sich NUR das Ziel.
+ziel_case() { # T_HOST T_PATH -> R
+  rm -rf "$WORK/state"; : > "$WORK/snaps"
+  local ts
+  ts="$(run "$SRC_A" 'resume_init >/dev/null; echo "$SNAP_TS"')"
+  echo "ZPool/BackupPC@pre_rsync_$ts" > "$WORK/snaps"
+  T_HOST="$1" T_PATH="$2" run "$SRC_A" 'resume_init >/dev/null; echo "R=$RESUME"'
+}
+out="$(ziel_case box.example /home)"
+[[ "$out" == "R=1" ]] && ok ziel "Kontrolle: gleiches Ziel wird fortgesetzt" || bad ziel "Kontrolle erhalten '$out'"
+out="$(ziel_case other.example /home)"
+[[ "$out" == "R=0" ]] && ok ziel "anderer Storage-Box-Host verwirft den Stand" || bad ziel "erhalten '$out'"
+out="$(ziel_case box.example /home/neu)"
+[[ "$out" == "R=0" ]] && ok ziel "anderer Zielpfad verwirft den Stand" || bad ziel "erhalten '$out'"
+
+# 6c) zwei Snapshot-Quellen, Pause in der ersten (Codex-Befund P2 PR #18):
+#     beide Snapshots existieren (vorab angelegt) -> Fortsetzung
+write_state "$TS" "$NOW" "$SRC_2"; printf 'shard:A|x/00\n' > "$WORK/state/done"
+printf 'ZPool/A@pre_rsync_%s\nZPool/B@pre_rsync_%s\n' "$TS" "$TS" > "$WORK/snaps"
+out="$(run "$SRC_2" 'resume_init >/dev/null; echo "R=$RESUME N=$(resume_done_count)"')"
+[[ "$out" == "R=1 N=1" ]] && ok zwei-quellen "Pause in Quelle 1 behaelt den Stand (beide Snapshots da)" || bad zwei-quellen "erhalten '$out'"
+
 # 7) Merkliste exakt
 rm -rf "$WORK/state"; mkdir -p "$WORK/state"; : > "$WORK/state/done"
 out="$(run "$SRC_A" 'resume_mark_done "shard:P" "cpool/10"; resume_is_done "shard:P" "cpool/1" && echo A || echo a; resume_is_done "shard:P" "cpool/10" && echo B || echo b; resume_is_done "shard:Q" "cpool/10" && echo C || echo c; resume_done_count' | tr '\n' ' ')"
@@ -137,6 +162,11 @@ grep -q 'resume_is_done "shard:\$RESUME_SRC_KEY"' "$TARGET" && grep -q 'resume_m
 fin_block="$(awk '/^if \(\( FINAL_RC == 0 \)\); then/{on=1} on{print} on&&/^fi/{exit}' "$TARGET")"
 [[ "$fin_block" == *resume_finish* ]] && [[ "$(grep -c 'resume_finish$' "$TARGET")" == "1" ]] \
   && ok guard "Stand wird nur bei Erfolg verworfen" || bad guard "resume_finish nicht (nur) im Erfolgszweig"
+l_pre="$(grep -n '^# Alle benoetigten Snapshots VOR dem ersten Transfer' "$TARGET" | cut -d: -f1)"
+l_loop="$(grep -n '^for ((i=0; i<NUM_SRC; i++)); do' "$TARGET" | cut -d: -f1)"
+[[ -n "$l_pre" && -n "$l_loop" ]] && (( l_pre < l_loop )) && [[ "$(grep -c 'run_root zfs snapshot' "$TARGET")" == "1" ]] \
+  && ok guard "alle Snapshots werden vor der Quellen-Schleife angelegt (nur dort)" \
+  || bad guard "Snapshots nicht (nur) vor der Quellen-Schleife angelegt"
 nas_dir="$(grep -m1 -oE 'RESUME_DIR="\$\{OFFSITE_RESUME_DIR:-[^}]+\}"' "$TARGET" | sed -E 's/.*:-([^}]+)\}"/\1/')"
 api_dir="$(grep -m1 -oE '^REMOTE_RESUME_DIR = "[^"]+"' "$API" | sed -E 's/.*"([^"]+)"/\1/')"
 [[ -n "$nas_dir" && "$nas_dir" == "$api_dir" ]] && ok guard "Fortsetzungs-Pfad identisch ($nas_dir)" \

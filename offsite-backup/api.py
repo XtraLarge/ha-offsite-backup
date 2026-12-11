@@ -494,6 +494,10 @@ def abort_backup():
             except OSError:
                 pass
             _clear_catchup()
+            # Behaltenen Snapshot + Fortsetzungsstand freigeben (sonst hielte der
+            # Snapshot gelöschte BackupPC-Daten fest, und ein späterer manueller
+            # Start würde den abgebrochenen Stand fortsetzen).
+            _cleanup_nas_run(keep_resume=False)
             _write_final_status("failed", reason="Etappen-Modus manuell beendet – Offsite-Lauf unvollständig")
             log.info("Etappen-Modus manuell beendet (keine automatische Fortsetzung)")
             return True, "Etappen-Modus beendet – keine automatische Fortsetzung"
