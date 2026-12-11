@@ -204,6 +204,16 @@ crash-consistent, and the double load slows down both sides.
   storage box snapshot is only created after a complete run, until then the last
   `Snap_…` stays the clean fallback. No fixed times.
 - After the transfer (Hetzner snapshot, retention) the run is no longer paused.
+- **Resume on the same snapshot** (since 1.16.0): on a pause (and on a scheduled
+  resume after a crash) the ZFS snapshot and a list of completed parts stay on
+  the ZFS host (`/var/lib/offsite-backup`). The next stage continues on the same
+  snapshot and only transfers the open parts; completed parts show up in the log
+  as "Shard fertig: … (aus früherer Etappe)". All stages together form one
+  consistent point in time. Live sources without a snapshot are re-synced in
+  every stage. The state is discarded when older than 6 days (`RESUME_MAX_AGE`),
+  when the sources changed, a snapshot is missing, on manual abort, or when crash
+  recovery gives up. While it exists, the snapshot keeps the space of data
+  deleted by BackupPC in the meantime.
 - A **manual abort** ends stage mode, also while paused (button "Etappen-Modus beenden"). It also ends when crash recovery gives up after 3 attempts. State: `/data/catchup-pending`. Disabled
   together with `auto_resume_backup: false`.
 

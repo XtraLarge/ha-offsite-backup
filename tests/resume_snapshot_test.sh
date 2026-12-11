@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# resume_snapshot_test.sh — Fortsetzung auf demselben Snapshot (1.16.0).
+#
+# Hintergrund: Im Etappen-Modus (1.15.0) verwarf jede Pause den ZFS-Snapshot,
+# und die naechste Etappe musste alle 162 Pool-Teile von vorn vergleichen
+# (Etappe 2 am 2026-12-11: 13 min, 0 Dateien uebertragen, nur Vergleich).
+# Jetzt bleiben Snapshot und Merkliste der fertigen Teile erhalten.
+#
+# DIESER TEST PRUEFT (nachgebildetes zfs, ohne echte Snapshots)
+#   1. ohne Stand                    -> neuer Stand, Zustandsdatei geschrieben
+#   2. gueltiger Stand + Snapshot    -> Fortsetzung mit demselben SNAP_TS
+#   3. Snapshot fehlt                -> verworfen, Merkliste geleert
+#   4. Stand zu alt                  -> verworfen
+#   5. Quellen geaendert             -> verworfen
+#   6. Quelle schon fertig           -> ihr Snapshot wird nicht mehr gebraucht
+#   7. Merkliste: exakter Vergleich ("cpool/1" != "cpool/10"), Zaehler
+#   8. QUELLCODE-GUARDS: resume_init vor dem Aufraeumen, Aufraeumen behaelt den
+#      Fortsetzungs-Snapshot, Shard-Schleife ueberspringt/merkt, Abschluss
+#      verwirft den Stand nur bei Erfolg; Pfad identisch zu api.py
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET="$REPO_ROOT/offsite-backup/scripts/backup_nas.sh"
+API="$REPO_ROOT/offsite-backup/api.py"
+fails=0
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+ok()   { echo "OK   [$1] $2"; }
+bad()  { echo "FAIL [$1] $2"; fails=$(( fails + 1 )); }
+
+extract() {
+  awk -v name="$1" '
+    $0 ~ "^"name"\\(\\) \\{" { on=1 }
+    on { print }
+    on && /^}/ { exit }
+  ' "$TARGET"
+}
+
+command -v jq >/dev/null || { echo "FAIL [setup] jq fehlt (wird fuer den Test gebraucht)"; exit 1; }
+if ! grep -q '^resume_init() {' "$TARGET"; then
+  echo "FAIL [setup] resume_init fehlt in $TARGET"; exit 1
+fi
+
+LIB="$WORK/lib.sh"
+{
+  echo 'run_root() { "$@"; }'
+  echo 'SNAPSHOT_PREFIX=pre_rsync'
+  echo 'RESUME_MAX_AGE="${RESUME_MAX_AGE:-518400}"'
+  echo 'RESUME=0'
+  for fn in resume_sources_hash resume_is_done resume_mark_done resume_done_count resume_finish resume_init; do
+    extract "$fn"
+  done
+} > "$LIB"
+
+# zfs-Attrappe: "zfs list -H -o name <snap>" -> 0, wenn <snap> in $STUB_DIR/snaps steht
+cat > "$WORK/zfs" <<'EOF'
+#!/usr/bin/env bash
+last="${!#}"
+grep -qxF -- "$last" "$STUB_DIR/snaps" 2>/dev/null
+EOF
+chmod +x "$WORK/zfs"
+
+SRC_A='[{"dataset":"ZPool/BackupPC","path":"","dest":"ZPool/BackupPC","snapshot":true,"parallel":true},{"dataset":"","path":"/x","dest":"x","snapshot":false,"parallel":false}]'
+SRC_B='[{"dataset":"ZPool/BackupPC","path":"","dest":"ZPool/BackupPC","snapshot":true,"parallel":true}]'
+
+run() { # SOURCES_JSON snippet -> stdout
+  STUB_DIR="$WORK" PATH="$WORK:$PATH" SOURCES_JSON="$1" RESUME_DIR="$WORK/state" \
+    bash -c "set -euo pipefail; source '$LIB'; $2" 2>&1
+}
+
+hash_of() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+write_state() { # ts created sources
+  mkdir -p "$WORK/state"
+  printf 'snap_ts=%s\ncreated=%s\nsources=%s\n' "$1" "$2" "$(hash_of "$3")" > "$WORK/state/state"
+}
+NOW="$(date +%s)"
+TS="2026-12-11_06-48-09"
+
+# 1) ohne Stand
+rm -rf "$WORK/state"; : > "$WORK/snaps"
+out="$(run "$SRC_A" 'resume_init >/dev/null; echo "R=$RESUME TS=$SNAP_TS"')"
+if [[ "$out" =~ R=0\ TS=[0-9]{4}-[0-9]{2}-[0-9]{2}_ ]] && grep -q '^snap_ts=' "$WORK/state/state"; then
+  ok neu "ohne Stand: neuer Stand angelegt ($out)"
+else bad neu "erwartet R=0 + Zustandsdatei, erhalten '$out'"; fi
+
+# 2) gueltiger Stand + Snapshot vorhanden
+write_state "$TS" "$NOW" "$SRC_A"; printf 'shard:ZPool/BackupPC|cpool/00\n' > "$WORK/state/done"
+echo "ZPool/BackupPC@pre_rsync_$TS" > "$WORK/snaps"
+out="$(run "$SRC_A" 'resume_init >/dev/null; echo "R=$RESUME TS=$SNAP_TS N=$(resume_done_count)"')"
+[[ "$out" == "R=1 TS=$TS N=1" ]] && ok fortsetzung "gleicher Snapshot-Stand, Merkliste erhalten" \
+  || bad fortsetzung "erwartet 'R=1 TS=$TS N=1', erhalten '$out'"
+
+# 3) Snapshot fehlt
+write_state "$TS" "$NOW" "$SRC_A"; printf 'shard:ZPool/BackupPC|cpool/00\n' > "$WORK/state/done"
+: > "$WORK/snaps"
+out="$(run "$SRC_A" 'resume_init >/dev/null; echo "R=$RESUME N=$(resume_done_count)"')"
+[[ "$out" == "R=0 N=0" ]] && ok snapshot-fehlt "verworfen, Merkliste geleert" || bad snapshot-fehlt "erhalten '$out'"
+
+# 4) zu alt
+write_state "$TS" "$(( NOW - 600000 ))" "$SRC_A"; echo "ZPool/BackupPC@pre_rsync_$TS" > "$WORK/snaps"
+out="$(run "$SRC_A" 'resume_init >/dev/null; echo "R=$RESUME"')"
+[[ "$out" == "R=0" ]] && ok zu-alt "Stand aelter als RESUME_MAX_AGE verworfen" || bad zu-alt "erhalten '$out'"
+
+# 5) Quellen geaendert
+write_state "$TS" "$NOW" "$SRC_A"
+out="$(run "$SRC_B" 'resume_init >/dev/null; echo "R=$RESUME"')"
+[[ "$out" == "R=0" ]] && ok quellen "geaenderte Quellen verwerfen den Stand" || bad quellen "erhalten '$out'"
+
+# 6) Quelle schon fertig -> Snapshot nicht mehr noetig
+write_state "$TS" "$NOW" "$SRC_A"; printf 'src|ZPool/BackupPC\n' > "$WORK/state/done"; : > "$WORK/snaps"
+out="$(run "$SRC_A" 'resume_init >/dev/null; echo "R=$RESUME TS=$SNAP_TS"')"
+[[ "$out" == "R=1 TS=$TS" ]] && ok quelle-fertig "fertige Quelle braucht keinen Snapshot mehr" || bad quelle-fertig "erhalten '$out'"
+
+# 6b) jq scheitert -> Stand gilt als nicht fortsetzbar (Fail-safe)
+write_state "$TS" "$NOW" "$SRC_A"; : > "$WORK/state/done"; echo "ZPool/BackupPC@pre_rsync_$TS" > "$WORK/snaps"
+mkdir -p "$WORK/jqfail"; printf '#!/usr/bin/env bash\nexit 3\n' > "$WORK/jqfail/jq"
+chmod +x "$WORK/jqfail/jq"
+out="$(STUB_DIR="$WORK" PATH="$WORK/jqfail:$WORK:$PATH" SOURCES_JSON="$SRC_A" RESUME_DIR="$WORK/state" \
+  bash -c "set -euo pipefail; source '$LIB'; resume_init >/dev/null; echo R=\$RESUME" 2>&1)"
+[[ "$out" == "R=0" ]] && ok jq-fehler "scheitert jq, wird nicht fortgesetzt (Fail-safe)" || bad jq-fehler "erhalten '$out'"
+
+# 7) Merkliste exakt
+rm -rf "$WORK/state"; mkdir -p "$WORK/state"; : > "$WORK/state/done"
+out="$(run "$SRC_A" 'resume_mark_done "shard:P" "cpool/10"; resume_is_done "shard:P" "cpool/1" && echo A || echo a; resume_is_done "shard:P" "cpool/10" && echo B || echo b; resume_is_done "shard:Q" "cpool/10" && echo C || echo c; resume_done_count' | tr '\n' ' ')"
+[[ "$out" == "a B c 1 " ]] && ok merkliste "exakter Vergleich, Zaehler stimmt" || bad merkliste "erhalten '$out'"
+
+# 8) Quellcode-Guards
+l_init="$(grep -n '^resume_init$' "$TARGET" | head -1 | cut -d: -f1)"
+l_clean="$(grep -n 'Gefundene \${SNAPSHOT_PREFIX}-Snapshots vor Cleanup' "$TARGET" | head -1 | cut -d: -f1)"
+[[ -n "$l_init" && -n "$l_clean" ]] && (( l_init < l_clean )) \
+  && ok guard "resume_init (Z. $l_init) vor dem Aufraeumen (Z. $l_clean)" || bad guard "resume_init fehlt oder steht nach dem Aufraeumen"
+grep -q 'Behalte Snapshot für die Fortsetzung' "$TARGET" && ok guard "Aufraeumen behaelt den Fortsetzungs-Snapshot" \
+  || bad guard "Aufraeumen behaelt den Fortsetzungs-Snapshot nicht"
+grep -q 'resume_is_done "shard:\$RESUME_SRC_KEY"' "$TARGET" && grep -q 'resume_mark_done "shard:\$RESUME_SRC_KEY"' "$TARGET" \
+  && ok guard "Shard-Schleife ueberspringt und merkt Teile" || bad guard "Shard-Schleife ohne Merkliste"
+fin_block="$(awk '/^if \(\( FINAL_RC == 0 \)\); then/{on=1} on{print} on&&/^fi/{exit}' "$TARGET")"
+[[ "$fin_block" == *resume_finish* ]] && [[ "$(grep -c 'resume_finish$' "$TARGET")" == "1" ]] \
+  && ok guard "Stand wird nur bei Erfolg verworfen" || bad guard "resume_finish nicht (nur) im Erfolgszweig"
+nas_dir="$(grep -m1 -oE 'RESUME_DIR="\$\{OFFSITE_RESUME_DIR:-[^}]+\}"' "$TARGET" | sed -E 's/.*:-([^}]+)\}"/\1/')"
+api_dir="$(grep -m1 -oE '^REMOTE_RESUME_DIR = "[^"]+"' "$API" | sed -E 's/.*"([^"]+)"/\1/')"
+[[ -n "$nas_dir" && "$nas_dir" == "$api_dir" ]] && ok guard "Fortsetzungs-Pfad identisch ($nas_dir)" \
+  || bad guard "Pfad NAS '$nas_dir' != api.py '$api_dir'"
+
+if (( fails > 0 )); then echo "$fails Fehler"; exit 1; fi
+echo "Alle Faelle gruen"

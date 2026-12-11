@@ -46,12 +46,17 @@ api.BACKUP_LOCK = os.path.join(tmp, "backup-running")
 
 opts = {"auto_resume_backup": True}
 probe = {"val": (0, False)}
-calls = {"stop": 0, "trigger": 0, "status": []}
+calls = {"stop": 0, "trigger": 0, "status": [], "keep": []}
 
 orig_probe = api._backuppc_probe
 api.read_options = lambda: dict(opts)
 api._backuppc_probe = lambda: probe["val"]
-api._stop_nas_run = lambda: calls.__setitem__("stop", calls["stop"] + 1)
+def _fake_stop(keep_resume=False):
+    calls["stop"] += 1
+    calls["keep"].append(keep_resume)
+
+
+api._stop_nas_run = _fake_stop
 api._archive_run_log = lambda *a, **k: None
 api._nas_ssh = lambda *a, **k: None
 
@@ -71,7 +76,7 @@ def reset():
             os.remove(p)
     api._catchup.update(idle_since=0.0, busy_hits=0, last_check=0.0)
     api._resume.update(attempts=0, next_at=0.0)
-    calls.update(stop=0, trigger=0, status=[])
+    calls.update(stop=0, trigger=0, status=[], keep=[])
     opts["auto_resume_backup"] = True
     probe["val"] = (0, False)
 
@@ -86,6 +91,7 @@ p2 = api._maybe_pause_for_backuppc(now=1000 + S // 2)        # zu frueh, keine P
 p3 = api._maybe_pause_for_backuppc(now=1000 + S)
 check(not p1 and not p2 and p3, "Pause erst beim 2. Treffer in Folge (im Pruefabstand)")
 check(calls["stop"] == 1, "Pause beendet den NAS-Lauf genau einmal")
+check(calls["keep"] == [True], "Pause behaelt Snapshot und Fortsetzungsstand (keep_resume=True)")
 check(os.path.exists(api.CATCHUP_MARKER), "Pause setzt den Etappen-Marker")
 check(calls["status"] and calls["status"][-1][0] == "failed" and "Pausiert" in calls["status"][-1][1],
       "Pause meldet Status failed mit Grund 'Pausiert …'")
@@ -164,6 +170,7 @@ api.is_backup_running = lambda: True
 ok, _ = api.abort_backup()
 check(ok and not os.path.exists(api.CATCHUP_MARKER) and os.path.exists(api.ABORT_MARKER),
       "manueller Abbruch beendet den Etappen-Modus und setzt den Abbruch-Marker")
+check(calls["keep"] == [False], "manueller Abbruch verwirft Snapshot und Fortsetzungsstand")
 
 # --- 4b) Abbruch in der Pause (Codex-Befund PR #17) ---------------------------
 reset()
@@ -198,12 +205,31 @@ check(not any(res), "geplante Absturz-Wiederaufnahme hat Vorrang vor dem Etappen
 reset()
 api._set_catchup("test")
 api._resume["attempts"] = api.MAX_RESUME_ATTEMPTS
-api._cleanup_nas_run = lambda: None
+cleanups = []
+orig_cleanup = api._cleanup_nas_run
+api._cleanup_nas_run = lambda keep_resume=False: cleanups.append(keep_resume)
 api._write_status = lambda st: None
 api._nas_run_shows_permanent_failure = lambda: False
 api._handle_stuck("crashed")
 check(api._resume["next_at"] == -1.0 and not os.path.exists(api.CATCHUP_MARKER),
       "Absturz-Limit erreicht -> Etappen-Modus wird beendet")
+check(cleanups == [False], "Absturz-Limit erreicht -> Snapshot und Fortsetzungsstand verwerfen")
+reset()
+cleanups.clear()
+api._handle_stuck("crashed")
+check(cleanups == [True] and api._resume["next_at"] > 0,
+      "geplante Absturz-Wiederaufnahme behaelt Snapshot und Fortsetzungsstand")
+
+# Aufraeum-Befehl selbst: behalten vs. verwerfen
+sent = []
+api._nas_ssh = lambda cmd, timeout=12: sent.append(cmd)
+orig_cleanup(keep_resume=True)
+orig_cleanup(keep_resume=False)
+check("zfs destroy" not in sent[0] and api.REMOTE_RESUME_DIR not in sent[0] and "pkill" in sent[0],
+      "keep_resume=True: Prozesse beenden, Snapshot und Stand bleiben")
+check("zfs destroy" in sent[1] and f"rm -f {api.REMOTE_RESUME_DIR}/state" in sent[1],
+      "keep_resume=False: Snapshots loeschen und Stand verwerfen")
+api._nas_ssh = lambda *a, **k: None
 
 # --- 5) Abschluss ---------------------------------------------------------------
 class R:
