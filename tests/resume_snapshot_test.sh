@@ -48,7 +48,8 @@ LIB="$WORK/lib.sh"
   echo 'SNAPSHOT_PREFIX=pre_rsync'
   echo 'RESUME_MAX_AGE="${RESUME_MAX_AGE:-518400}"'
   echo 'RESUME=0'
-  for fn in resume_sources_hash resume_is_done resume_mark_done resume_done_count resume_finish resume_init; do
+  for fn in resume_sources_hash resume_is_done resume_mark_done resume_done_count resume_finish \
+            resume_prepare_dir snapshot_still_needed resume_init; do
     extract "$fn"
   done
 } > "$LIB"
@@ -144,6 +145,27 @@ write_state "$TS" "$NOW" "$SRC_2"; printf 'shard:A|x/00\n' > "$WORK/state/done"
 printf 'ZPool/A@pre_rsync_%s\nZPool/B@pre_rsync_%s\n' "$TS" "$TS" > "$WORK/snaps"
 out="$(run "$SRC_2" 'resume_init >/dev/null; echo "R=$RESUME N=$(resume_done_count)"')"
 [[ "$out" == "R=1 N=1" ]] && ok zwei-quellen "Pause in Quelle 1 behaelt den Stand (beide Snapshots da)" || bad zwei-quellen "erhalten '$out'"
+
+# 6d) Verzeichnis nicht anlegbar (z. B. Nicht-root-User, Codex-Befund PR #18):
+#     Lauf geht ohne Fortsetzung weiter statt abzubrechen
+: > "$WORK/blocker"
+out="$(STUB_DIR="$WORK" PATH="$WORK:$PATH" SOURCES_JSON="$SRC_A" RESUME_DIR="$WORK/blocker/sub" \
+  bash -c "set -euo pipefail; source '$LIB'; resume_init; echo \"R=\$RESUME\"" 2>&1 | tail -n 1)"
+warn="$(STUB_DIR="$WORK" PATH="$WORK:$PATH" SOURCES_JSON="$SRC_A" RESUME_DIR="$WORK/blocker/sub" \
+  bash -c "set -euo pipefail; source '$LIB'; resume_init" 2>&1 | grep -c 'nicht beschreibbar' || true)"
+[[ "$out" == "R=0" && "$warn" == "1" ]] && ok verzeichnis "nicht beschreibbares Verzeichnis: Warnung, Lauf geht weiter" \
+  || bad verzeichnis "erhalten '$out' / Warnungen $warn"
+grep -q 'run_root chown "$(id -u):$(id -g)" "$RESUME_DIR"' "$TARGET" \
+  && ok verzeichnis "Nicht-root-User: Verzeichnis wird per run_root uebereignet" || bad verzeichnis "kein chown fuer Nicht-root-User"
+
+# 6e) zwei Quellen auf demselben Dataset (Codex-Befund PR #18): Snapshot bleibt,
+#     bis beide fertig sind
+SRC_S='[{"dataset":"ZPool/A","path":"","dest":"A1","snapshot":true,"parallel":false},{"dataset":"ZPool/A","path":"","dest":"A2","snapshot":true,"parallel":false}]'
+rm -rf "$WORK/state"; mkdir -p "$WORK/state"; : > "$WORK/state/done"
+out="$(run "$SRC_S" 'resume_mark_done src A1; snapshot_still_needed ZPool/A && echo noch || echo frei; resume_mark_done src A2; snapshot_still_needed ZPool/A && echo noch || echo frei' | tr '\n' ' ')"
+[[ "$out" == "noch frei " ]] && ok geteilt "geteilter Snapshot bleibt bis zur letzten Quelle" || bad geteilt "erhalten '$out'"
+grep -q 'if snapshot_still_needed "$S_DATASET"; then' "$TARGET" \
+  && ok geteilt "Quellen-Schleife loescht nur ungebrauchte Snapshots" || bad geteilt "Schleife prueft geteilte Snapshots nicht"
 
 # 7) Merkliste exakt
 rm -rf "$WORK/state"; mkdir -p "$WORK/state"; : > "$WORK/state/done"

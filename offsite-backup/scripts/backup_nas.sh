@@ -367,14 +367,42 @@ resume_done_count() {
   fi
 }
 
+# 0, wenn noch eine NICHT fertige Snapshot-Quelle dasselbe Dataset nutzt
+# (dann darf der gemeinsame Snapshot noch nicht geloescht werden).
+snapshot_still_needed() {
+  local want="$1" ds dest
+  while IFS=$'\t' read -r ds dest; do
+    [[ "$ds" == "$want" ]] || continue
+    if ! resume_is_done "src" "$dest"; then return 0; fi
+  done < <(jq -r '.[] | select(.snapshot==true) | [(.dataset // ""), .dest] | @tsv' <<<"$SOURCES_JSON")
+  return 1
+}
+
 resume_finish() {
   rm -f "$RESUME_DIR/state" "$RESUME_DIR/done"
 }
 
+# Stellt RESUME_DIR fuer den SSH-User beschreibbar bereit (bei Nicht-root-User
+# per run_root anlegen und uebereignen). Klappt das nicht, laeuft der Lauf
+# trotzdem – nur ohne Fortsetzung (temporaeres Verzeichnis, kein Abbruch).
+resume_prepare_dir() {
+  if [[ ! -d "$RESUME_DIR" ]]; then
+    mkdir -p "$RESUME_DIR" 2>/dev/null || run_root mkdir -p "$RESUME_DIR" 2>/dev/null || true
+  fi
+  if [[ -d "$RESUME_DIR" && ! -w "$RESUME_DIR" ]]; then
+    run_root chown "$(id -u):$(id -g)" "$RESUME_DIR" 2>/dev/null || true
+  fi
+  if [[ ! -d "$RESUME_DIR" || ! -w "$RESUME_DIR" ]]; then
+    echo "$(date '+%F %T'): WARN: $RESUME_DIR nicht beschreibbar – Lauf ohne Fortsetzungsmöglichkeit"
+    RESUME_DIR="$(mktemp -d)"
+  fi
+}
+
 # Setzt SNAP_TS und RESUME (1 = Fortsetzung, 0 = neuer Stand).
 resume_init() {
-  local state_file="$RESUME_DIR/state" ts="" created="" hash="" now snap_missing=0 ds dest snap_list
-  mkdir -p "$RESUME_DIR"
+  local state_file ts="" created="" hash="" now snap_missing=0 ds dest snap_list
+  resume_prepare_dir
+  state_file="$RESUME_DIR/state"
   if [[ -f "$state_file" ]]; then
     ts="$(sed -n 's/^snap_ts=//p' "$state_file")"
     created="$(sed -n 's/^created=//p' "$state_file")"
@@ -542,8 +570,12 @@ for ((i=0; i<NUM_SRC; i++)); do
       run_rsync "$MP/.zfs/snapshot/$SNAP/" "${OFFSITE_USER}@${OFFSITE_HOST}:${DST_REMOTE%/}/"
     fi
     resume_mark_done "src" "$S_DEST"
-    echo "$(date '+%F %T'): Snapshot löschen: ${S_DATASET}@${SNAP}"
-    zfs_destroy_retry "${S_DATASET}@${SNAP}"
+    if snapshot_still_needed "$S_DATASET"; then
+      echo "$(date '+%F %T'): Snapshot bleibt für weitere Quellen desselben Datasets: ${S_DATASET}@${SNAP}"
+    else
+      echo "$(date '+%F %T'): Snapshot löschen: ${S_DATASET}@${SNAP}"
+      zfs_destroy_retry "${S_DATASET}@${SNAP}"
+    fi
   else
     [[ -z "$S_PATH" ]] && { echo "$(date '+%F %T'): FEHLER: live-Quelle ohne path (dest=$S_DEST)"; exit 1; }
     if [[ -d "$S_PATH" ]]; then
