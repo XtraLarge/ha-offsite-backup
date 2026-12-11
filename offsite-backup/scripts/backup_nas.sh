@@ -342,8 +342,12 @@ RESUME_MAX_AGE="${RESUME_MAX_AGE:-518400}"   # 6 Tage (unter dem Wochenrhythmus)
 [[ "$RESUME_MAX_AGE" =~ ^[0-9]+$ ]] || RESUME_MAX_AGE=518400
 RESUME=0
 
+# Identitaet eines Fortsetzungsstands: Quellen UND Ziel. Aendert sich eines davon
+# (z. B. anderer Storage-Box-Host oder -Pfad), gilt die Merkliste nicht mehr –
+# sonst wuerden Teile uebersprungen, die nie am neuen Ziel angekommen sind.
 resume_sources_hash() {
-  printf '%s' "$SOURCES_JSON" | sha256sum | cut -d' ' -f1
+  printf '%s\n%s@%s:%s:%s\n' "$SOURCES_JSON" "${OFFSITE_USER:-}" "${OFFSITE_HOST:-}" \
+    "${OFFSITE_PORT:-}" "${OFFSITE_PATH:-}" | sha256sum | cut -d' ' -f1
 }
 
 # Exakter Zeilenvergleich (kein Praefix: "cpool/1" != "cpool/10").
@@ -493,6 +497,21 @@ done
 
 # SNAP_TS (gemeinsamer Zeitstempel aller Snapshots dieses Laufs) setzt resume_init.
 
+# Alle benoetigten Snapshots VOR dem ersten Transfer anlegen: ein gemeinsamer
+# Zeitpunkt fuer alle Quellen, und eine Pause waehrend einer frueheren Quelle
+# verwirft den Fortsetzungsstand nicht, weil spaetere Quellen ihren Snapshot
+# schon haben (resume_init verlangt die Snapshots aller offenen Quellen).
+while IFS=$'\t' read -r ds dest; do
+  [[ -z "$ds" ]] && continue
+  if resume_is_done "src" "$dest"; then continue; fi
+  if run_root zfs list -H -o name "${ds}@${SNAPSHOT_PREFIX}_${SNAP_TS}" >/dev/null 2>&1; then
+    echo "$(date '+%F %T'): Snapshot weiterverwenden (Fortsetzung): ${ds}@${SNAPSHOT_PREFIX}_${SNAP_TS}"
+  else
+    echo "$(date '+%F %T'): Snapshot erstellen: ${ds}@${SNAPSHOT_PREFIX}_${SNAP_TS}"
+    run_root zfs snapshot "${ds}@${SNAPSHOT_PREFIX}_${SNAP_TS}"
+  fi
+done < <(jq -r '.[] | select(.snapshot==true) | [(.dataset // ""), .dest] | @tsv' <<<"$SOURCES_JSON")
+
 NUM_SRC="$(jq 'length' <<<"$SOURCES_JSON")"
 for ((i=0; i<NUM_SRC; i++)); do
   ENTRY="$(jq -c ".[$i]" <<<"$SOURCES_JSON")"
@@ -512,11 +531,10 @@ for ((i=0; i<NUM_SRC; i++)); do
     fi
     SNAP="${SNAPSHOT_PREFIX}_${SNAP_TS}"
     MP="$(zfs get -H -o value mountpoint "$S_DATASET")"
-    if (( RESUME == 1 )) && run_root zfs list -H -o name "${S_DATASET}@${SNAP}" >/dev/null 2>&1; then
-      echo "$(date '+%F %T'): Snapshot weiterverwenden (Fortsetzung): ${S_DATASET}@${SNAP}"
-    else
-      echo "$(date '+%F %T'): Snapshot erstellen: ${S_DATASET}@${SNAP}"
-      run_root zfs snapshot "${S_DATASET}@${SNAP}"
+    # Snapshot wurde vor der Schleife angelegt bzw. wird weiterverwendet.
+    if ! run_root zfs list -H -o name "${S_DATASET}@${SNAP}" >/dev/null 2>&1; then
+      echo "$(date '+%F %T'): FEHLER: Snapshot ${S_DATASET}@${SNAP} fehlt"
+      exit 1
     fi
     if [[ "$S_PAR" == "true" ]]; then
       RESUME_SRC_KEY="$S_DEST" run_rsync_parallel "$MP/.zfs/snapshot/$SNAP/" "$DST_REMOTE"

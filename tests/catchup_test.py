@@ -176,9 +176,15 @@ check(calls["keep"] == [False], "manueller Abbruch verwirft Snapshot und Fortset
 reset()
 api._set_catchup("test")
 api.is_backup_running = lambda: False
+paused_cleanups = []
+_orig_c = api._cleanup_nas_run
+api._cleanup_nas_run = lambda keep_resume=False: paused_cleanups.append(keep_resume)
 ok, msg = api.abort_backup()
+api._cleanup_nas_run = _orig_c
 check(ok and not os.path.exists(api.CATCHUP_MARKER) and os.path.exists(api.ABORT_MARKER),
       "Abbruch in der Pause (kein Lauf aktiv) beendet den Etappen-Modus")
+check(paused_cleanups == [False],
+      "Abbruch in der Pause gibt behaltenen Snapshot + Fortsetzungsstand frei (Codex-Befund PR #18)")
 probe["val"] = (0, False)
 res = [api._maybe_resume_catchup(now=20000 + i * api.CATCHUP_IDLE_SECS) for i in range(3)]
 check(not any(res), "nach Abbruch in der Pause keine automatische Fortsetzung")
