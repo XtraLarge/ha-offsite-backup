@@ -369,26 +369,26 @@ resume_finish() {
 
 # Setzt SNAP_TS und RESUME (1 = Fortsetzung, 0 = neuer Stand).
 resume_init() {
-  local f="$RESUME_DIR/state" ts="" created="" hash="" now missing=0 ds dest snap_list
+  local state_file="$RESUME_DIR/state" ts="" created="" hash="" now snap_missing=0 ds dest snap_list
   mkdir -p "$RESUME_DIR"
-  if [[ -f "$f" ]]; then
-    ts="$(sed -n 's/^snap_ts=//p' "$f")"
-    created="$(sed -n 's/^created=//p' "$f")"
-    hash="$(sed -n 's/^sources=//p' "$f")"
+  if [[ -f "$state_file" ]]; then
+    ts="$(sed -n 's/^snap_ts=//p' "$state_file")"
+    created="$(sed -n 's/^created=//p' "$state_file")"
+    hash="$(sed -n 's/^sources=//p' "$state_file")"
     now="$(date +%s)"
     if [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}$ && "$created" =~ ^[0-9]+$ ]] \
        && (( now - created <= RESUME_MAX_AGE )) && [[ "$hash" == "$(resume_sources_hash)" ]]; then
       # Liste zuerst vollstaendig holen: scheitert jq, gilt der Stand als NICHT
       # fortsetzbar (sonst wuerde eine leere Liste "nichts fehlt" bedeuten).
       if ! snap_list="$(jq -r '.[] | select(.snapshot==true) | [(.dataset // ""), .dest] | @tsv' <<<"$SOURCES_JSON")"; then
-        missing=1
+        snap_missing=1
       fi
       while IFS=$'\t' read -r ds dest; do
         [[ -z "$ds" ]] && continue
         if resume_is_done "src" "$dest"; then continue; fi
-        run_root zfs list -H -o name "${ds}@${SNAPSHOT_PREFIX}_${ts}" >/dev/null 2>&1 || missing=1
+        run_root zfs list -H -o name "${ds}@${SNAPSHOT_PREFIX}_${ts}" >/dev/null 2>&1 || snap_missing=1
       done <<<"$snap_list"
-      if (( missing == 0 )); then
+      if (( snap_missing == 0 )); then
         SNAP_TS="$ts"
         RESUME=1
         echo "$(date '+%F %T'): Fortsetzung auf Snapshot-Stand $ts ($(resume_done_count) Teile bereits übertragen)"
@@ -401,7 +401,7 @@ resume_init() {
   fi
   SNAP_TS="$(date +%F_%H-%M-%S)"
   RESUME=0
-  printf 'snap_ts=%s\ncreated=%s\nsources=%s\n' "$SNAP_TS" "$(date +%s)" "$(resume_sources_hash)" > "$f"
+  printf 'snap_ts=%s\ncreated=%s\nsources=%s\n' "$SNAP_TS" "$(date +%s)" "$(resume_sources_hash)" > "$state_file"
   : > "$RESUME_DIR/done"
 }
 
