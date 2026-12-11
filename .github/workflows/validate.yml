@@ -114,3 +114,4 @@ jobs:
           bash tests/pipefail_sigpipe_test.sh
           bash tests/hetzner_api_retry_test.sh
           bash tests/backuppc_guard_test.sh
+          bash tests/resume_snapshot_test.sh

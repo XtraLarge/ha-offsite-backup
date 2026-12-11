@@ -205,6 +205,17 @@ crash-konsistent, und die Doppellast bremst beide Seiten aus.
   Storage-Box-Snapshot entsteht erst nach einem vollständigen Lauf, bis dahin
   bleibt der letzte `Snap_…` der saubere Rückfallpunkt. Keine festen Uhrzeiten.
 - Nach dem Transfer (Hetzner-Snapshot, Retention) wird nicht mehr pausiert.
+- **Fortsetzung auf demselben Snapshot** (seit 1.16.0): Bei einer Pause (und bei
+  einer geplanten Wiederaufnahme nach Absturz) bleiben der ZFS-Snapshot und eine
+  Merkliste der fertigen Teile auf dem ZFS-Host (`/var/lib/offsite-backup`). Die
+  nächste Etappe arbeitet auf demselben Snapshot weiter und überträgt nur die
+  offenen Teile; fertige Teile erscheinen im Log als „Shard fertig: … (aus
+  früherer Etappe)". So entsteht über alle Etappen ein einheitlicher Stand.
+  Live-Quellen ohne Snapshot werden in jeder Etappe neu abgeglichen. Der Stand
+  wird verworfen, wenn er älter als 6 Tage ist (`RESUME_MAX_AGE`), die Quellen
+  geändert wurden, ein Snapshot fehlt, bei manuellem Abbruch oder wenn die
+  Absturz-Wiederaufnahme aufgibt. Solange er besteht, hält der Snapshot den
+  Platz der seither in BackupPC gelöschten Daten fest.
 - Ein **manueller Abbruch** beendet den Etappen-Modus, auch in der Pause (Knopf „Etappen-Modus beenden"). Gibt die Absturz-Wiederaufnahme nach 3 Versuchen auf, endet er ebenfalls. Zustand:
   `/data/catchup-pending`. Abschaltbar zusammen mit `auto_resume_backup: false`.
 
