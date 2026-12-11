@@ -28,6 +28,8 @@ NAS_KEY     = SECRETS_DIR + "/id_ed25519_storage"
 OFFSITE_KEY = SECRETS_DIR + "/id_ed25519_offsite"
 SCREEN_NAME = "offsite-backup"
 REMOTE_RUNDIR = "/dev/shm/offsite-backup"
+# Fortsetzungsstand auf der NAS (persistent, muss zu RESUME_DIR in backup_nas.sh passen).
+REMOTE_RESUME_DIR = "/var/lib/offsite-backup"
 ABORT_MARKER = "/data/aborted-by-user"   # manueller Abbruch → kein Auto-Resume
 # Etappen-Modus: Offsite-Lauf nur, solange BackupPC ruhig ist (dynamisch, keine
 # festen Uhrzeiten). Persistenter Marker = "Lauf noch nicht vollständig, wird
@@ -443,20 +445,27 @@ def _clear_abort_marker():
         pass
 
 
-def _cleanup_nas_run():
-    """Beendet screen + verwaiste Offsite-Prozesse, gibt den Snapshot-Mount frei,
-    löscht verwaiste pre_rsync-Snapshots (entkoppelt – zfs destroy kann blockieren)
-    und räumt das RunDir. Gemeinsam genutzt von Abbruch und Crash-Recovery."""
-    _nas_ssh(
+def _cleanup_nas_run(keep_resume=False):
+    """Beendet screen + verwaiste Offsite-Prozesse, gibt den Snapshot-Mount frei
+    und räumt das RunDir. Gemeinsam genutzt von Abbruch, Pause und Crash-Recovery.
+    keep_resume=True (Pause, geplante Wiederaufnahme): pre_rsync-Snapshot und
+    Fortsetzungsstand bleiben, die nächste Etappe arbeitet darauf weiter.
+    keep_resume=False (Abbruch, Aufgeben): Snapshots löschen (entkoppelt – zfs
+    destroy kann blockieren) und Fortsetzungsstand verwerfen."""
+    cmd = (
         f"screen -S {SCREEN_NAME} -X quit 2>/dev/null; "
         f"pkill -f '{REMOTE_RUNDIR}/backup_nas.sh' 2>/dev/null; "
         f"pkill -f '{REMOTE_RUNDIR}/nas_bootstrap.sh' 2>/dev/null; "
         r"pkill -f 'ctl-rsync-offline|\.zfs/snapshot/pre_rsync' 2>/dev/null; "
-        "for s in $(zfs list -t snapshot -H -o name 2>/dev/null | grep '@pre_rsync_'); do "
-        "nohup zfs destroy \"$s\" >/dev/null 2>&1 & done; "
-        f"rm -rf {REMOTE_RUNDIR}; true",
-        timeout=30,
     )
+    if not keep_resume:
+        cmd += (
+            "for s in $(zfs list -t snapshot -H -o name 2>/dev/null | grep '@pre_rsync_'); do "
+            "nohup zfs destroy \"$s\" >/dev/null 2>&1 & done; "
+            f"rm -f {REMOTE_RESUME_DIR}/state {REMOTE_RESUME_DIR}/done; "
+        )
+    cmd += f"rm -rf {REMOTE_RUNDIR}; true"
+    _nas_ssh(cmd, timeout=30)
     _state_cache["ts"] = 0.0
 
 
@@ -485,6 +494,10 @@ def abort_backup():
             except OSError:
                 pass
             _clear_catchup()
+            # Behaltenen Snapshot + Fortsetzungsstand freigeben (sonst hielte der
+            # Snapshot gelöschte BackupPC-Daten fest, und ein späterer manueller
+            # Start würde den abgebrochenen Stand fortsetzen).
+            _cleanup_nas_run(keep_resume=False)
             _write_final_status("failed", reason="Etappen-Modus manuell beendet – Offsite-Lauf unvollständig")
             log.info("Etappen-Modus manuell beendet (keine automatische Fortsetzung)")
             return True, "Etappen-Modus beendet – keine automatische Fortsetzung"
@@ -719,9 +732,12 @@ def _handle_stuck(cls):
             return
         # Erstes Erkennen dieses Hängers: aufräumen + Wiederaufnahme planen.
         log.warning("Offsite-Backup hängt (%s) – aufräumen + Wiederaufnahme planen", cls)
-        _cleanup_nas_run()
+        give_up = _resume["attempts"] >= MAX_RESUME_ATTEMPTS
+        # Geplante Wiederaufnahme: Snapshot + Fortsetzungsstand behalten.
+        # Aufgeben: alles verwerfen (kein dauerhaft festgehaltener Snapshot).
+        _cleanup_nas_run(keep_resume=not give_up)
         _write_status("failed")
-        if _resume["attempts"] >= MAX_RESUME_ATTEMPTS:
+        if give_up:
             log.error("Auto-Resume: Max. Versuche (%d) erreicht – gebe auf", MAX_RESUME_ATTEMPTS)
             _resume["next_at"] = -1.0
             _clear_catchup()   # aufgegeben → auch keine Etappen-Fortsetzung
@@ -822,10 +838,10 @@ def _catchup_reason():
             f"{mins} min ruhig ist (Etappe {d.get('stages', 1)}, offen seit {d.get('since', '?')[:16]})")
 
 
-def _stop_nas_run():
+def _stop_nas_run(keep_resume=False):
     """Beendet den NAS-Lauf und den lokalen Launcher (gemeinsam für Abbruch und Pause)."""
     global _backup_proc
-    _cleanup_nas_run()
+    _cleanup_nas_run(keep_resume=keep_resume)
     proc = _backup_proc
     if proc is not None and proc.poll() is None:
         proc.terminate()
@@ -861,7 +877,7 @@ def _maybe_pause_for_backuppc(now=None):
     log.warning("Etappen-Modus: BackupPC aktiv (%d Prozesse) – pausiere Offsite-Lauf", busy)
     tail = _nas_ssh(f"tail -n 400 '{REMOTE_RUNDIR}/run.log' 2>/dev/null", timeout=20)
     _set_catchup("BackupPC während des Transfers aktiv geworden")
-    _stop_nas_run()
+    _stop_nas_run(keep_resume=True)   # Snapshot + erledigte Teile behalten
     if tail is not None and tail.stdout:
         _archive_run_log("paused", BACKUPPC_BUSY_RC, tail.stdout)
     _write_final_status("failed", reason=_catchup_reason())
