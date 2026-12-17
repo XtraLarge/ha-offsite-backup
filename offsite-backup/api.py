@@ -612,7 +612,7 @@ def _finalize_from_nas():
         elif ec == BACKUPPC_BUSY_RC:
             if _catchup_enabled():
                 _set_catchup("BackupPC beim Start aktiv")
-                _write_final_status("failed", reason=_catchup_reason())
+                _write_final_status("paused", reason=_catchup_reason())
             else:
                 _write_final_status("failed", reason="Nicht gestartet: BackupPC aktiv (Sicherung/Nightly) – kein Offsite-Lauf parallel zu BackupPC")
             log.warning("Offsite-Lauf nicht gestartet: BackupPC aktiv (rc=%s) – status.json=failed", ec)
@@ -880,7 +880,7 @@ def _maybe_pause_for_backuppc(now=None):
     _stop_nas_run(keep_resume=True)   # Snapshot + erledigte Teile behalten
     if tail is not None and tail.stdout:
         _archive_run_log("paused", BACKUPPC_BUSY_RC, tail.stdout)
-    _write_final_status("failed", reason=_catchup_reason())
+    _write_final_status("paused", reason=_catchup_reason())
     _state_cache["ts"] = 0.0
     return True
 
@@ -1908,6 +1908,9 @@ class MQTTClient:
             "backup_started_at": get_backup_started_at(),
             "recovery_running": is_recovery_running(),
             "progress": get_progress(),
+            # Seit wann der Etappen-Modus offen ist (fuer Monitoring: eine Pause,
+            # die tagelang nicht weiterkommt, muss trotzdem auffallen).
+            "catchup_since": _read_catchup().get("since") if _catchup_pending() else None,
         }
         self._client.publish(self.STATE_TOPIC, json.dumps(state, ensure_ascii=False), retain=True)
 
@@ -2002,6 +2005,7 @@ DASHBOARD_HTML = """\
     .badge-ok    { background: #e8f5e9; color: var(--ok); }
     .badge-failed { background: #ffebee; color: var(--err); }
     .badge-running { background: #e3f2fd; color: var(--run); }
+    .badge-paused { background: #fff8e1; color: #8a6d00; }
     .badge-unbekannt { background: #f5f5f5; color: #999; }
     .actions { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .75rem; }
     button { border: none; padding: .55rem 1.2rem; border-radius: 6px; cursor: pointer; font-size: .88rem; font-weight: 500; transition: opacity .15s; }
@@ -2223,7 +2227,7 @@ function fmtDate(iso) {
 }
 
 function statusBadgeClass(s) {
-  const map = { success:'ok', failed:'failed', running:'running', unbekannt:'unbekannt' };
+  const map = { success:'ok', failed:'failed', paused:'paused', running:'running', unbekannt:'unbekannt' };
   return 'badge badge-' + (map[s] || 'unbekannt');
 }
 
