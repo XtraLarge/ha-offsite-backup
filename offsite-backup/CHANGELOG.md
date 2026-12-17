@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.17.0 - 2026-12-17
+
+### Geaendert
+- **Pause im Etappen-Modus meldet `paused` statt `failed`.** Bisher sah eine
+  geplante Pause (BackupPC aktiv) fuer HA-Automationen und Monitoring wie ein
+  Fehlschlag aus (Fehlalarm 2026-12-16). Der MQTT-Status enthaelt dazu
+  `catchup_since`, damit eine Pause, die nicht weiterkommt, trotzdem auffaellt.
+  Echte Fehler bleiben `failed`.
+
+### Neu
+- **Drosselung des Transfers.** Optionen `rsync_parallel_jobs` (1-16, Standard 6)
+  und `rsync_low_priority` (Standard an: rsync mit `nice -n 19` und
+  `ionice -c 3`). Anlass: der Wochenlauf brachte am 2026-12-16 den ZFS-Pool
+  der NAS an die Grenze (Timeouts bei Proxy und PBS).
+
 ## 1.16.0 - 2026-12-11
 
 ### Neu
