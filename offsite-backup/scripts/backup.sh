@@ -63,6 +63,12 @@ OFFSITE_BOX_ID=$(jq -r '.offsite_box_id' "$OPTIONS_FILE")
 OFFSITE_PATH=$(jq -r '.offsite_path // "/home"' "$OPTIONS_FILE")
 SNAPSHOT_PREFIX=$(jq -r '.snapshot_prefix // "pre_rsync"' "$OPTIONS_FILE")
 OFFSITE_SNAPSHOT_KEEP=$(jq -r '.offsite_snapshot_keep // 20' "$OPTIONS_FILE")
+# Drosselung des rsync auf der NAS (1.17.0): weniger parallele Shards und
+# niedrige CPU-/IO-Prioritaet, damit der Lauf andere Dienste auf dem Pool
+# nicht ausbremst.
+RSYNC_PARALLEL_JOBS=$(jq -r '.rsync_parallel_jobs // 6' "$OPTIONS_FILE")
+[[ "$RSYNC_PARALLEL_JOBS" =~ ^[1-9][0-9]*$ ]] || RSYNC_PARALLEL_JOBS=6
+RSYNC_LOW_PRIORITY=$(jq -r 'if .rsync_low_priority == false then "false" else "true" end' "$OPTIONS_FILE")
 # Frei konfigurierbare Quell-Mounts (Liste). base64, damit das JSON unverändert
 # durch den Launcher-Heredoc auf die NAS gelangt (keine Quoting-Probleme).
 BACKUP_SOURCES_B64=$(jq -c '.backup_sources // []' "$OPTIONS_FILE" | base64 -w0)
@@ -152,6 +158,8 @@ export OFFSITE_BOX_ID='${OFFSITE_BOX_ID}'
 export OFFSITE_PATH='${OFFSITE_PATH}'
 export SNAPSHOT_PREFIX='${SNAPSHOT_PREFIX}'
 export OFFSITE_SNAPSHOT_KEEP='${OFFSITE_SNAPSHOT_KEEP}'
+export RSYNC_PARALLEL_JOBS='${RSYNC_PARALLEL_JOBS}'
+export RSYNC_LOW_PRIORITY='${RSYNC_LOW_PRIORITY}'
 screen -dmS "\$SCREEN_NAME" bash "\$RUNDIR/nas_bootstrap.sh"
 sleep 1
 sessions="\$(screen -ls 2>/dev/null || true)"

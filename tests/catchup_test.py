@@ -93,8 +93,8 @@ check(not p1 and not p2 and p3, "Pause erst beim 2. Treffer in Folge (im Pruefab
 check(calls["stop"] == 1, "Pause beendet den NAS-Lauf genau einmal")
 check(calls["keep"] == [True], "Pause behaelt Snapshot und Fortsetzungsstand (keep_resume=True)")
 check(os.path.exists(api.CATCHUP_MARKER), "Pause setzt den Etappen-Marker")
-check(calls["status"] and calls["status"][-1][0] == "failed" and "Pausiert" in calls["status"][-1][1],
-      "Pause meldet Status failed mit Grund 'Pausiert …'")
+check(calls["status"] and calls["status"][-1][0] == "paused" and "Pausiert" in calls["status"][-1][1],
+      "Pause meldet Status paused mit Grund 'Pausiert …'")
 
 reset()
 probe["val"] = (5, False)
