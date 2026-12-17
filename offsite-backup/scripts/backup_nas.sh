@@ -113,6 +113,16 @@ RSYNC_OPTS=(
   --log-file="$RSYNC_LOG" --log-file-format="%t %o %i %n%L"
 )
 RSYNC_PARALLEL_JOBS="${RSYNC_PARALLEL_JOBS:-6}"
+[[ "$RSYNC_PARALLEL_JOBS" =~ ^[1-9][0-9]*$ ]] || RSYNC_PARALLEL_JOBS=6
+# Niedrige Prioritaet (Option rsync_low_priority, Standard an): nice fuer die
+# CPU (Verschluesselung/Checksummen), ionice Klasse idle fuer die Platten.
+# ZFS beachtet ionice nur eingeschraenkt; der wirksamere Hebel bei IO-Last
+# ist rsync_parallel_jobs.
+RSYNC_PRIO=()
+if [[ "${RSYNC_LOW_PRIORITY:-true}" == "true" ]]; then
+  command -v nice >/dev/null 2>&1 && RSYNC_PRIO+=(nice -n 19)
+  command -v ionice >/dev/null 2>&1 && RSYNC_PRIO+=(ionice -c 3)
+fi
 
 SSH_CTL="/tmp/ctl-rsync-offline-%C"
 SSH_CMD="ssh -p $OFFSITE_PORT -T -o Compression=no -c aes128-gcm@openssh.com \
@@ -211,7 +221,7 @@ run_rsync() {
     (while true; do echo "$(date '+%F %T'): läuft: $src"; sleep "$STATUS_INTERVAL"; done) &
     local status_pid=$!
     set +e
-    run_root rsync "${RSYNC_OPTS_EFF[@]}" -e "${RSYNC_SSH:-$SSH_CMD}" "$src" "$dst"
+    run_root ${RSYNC_PRIO[@]+"${RSYNC_PRIO[@]}"} rsync "${RSYNC_OPTS_EFF[@]}" -e "${RSYNC_SSH:-$SSH_CMD}" "$src" "$dst"
     local rc=$?
     set -e
     kill "$status_pid" >/dev/null 2>&1 || true
