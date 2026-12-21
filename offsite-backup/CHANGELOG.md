@@ -10,6 +10,10 @@
   Quelle (`chown --from`): Vorgabe `owner: "uid:gid"` in `backup_sources`, sonst
   der heutige Eigentümer des Ziels. Ohne beides gibt es einen Hinweis in Vorschau
   und Protokoll. Rechte und Zeitstempel bewahrt die Box.
+- **PBS-Stichprobe liest wirklich**: verify mit `--ignore-verified false`; vorher
+  meldete PBS bei kürzlich geprüften Sicherungen nur "SKIPPED: recently verified"
+  (Live-Test 2026-12-21).
+- Keine "Beendet"-Zeilen mehr im Rückhol-Protokoll.
 
 ## 1.19.0 - 2026-12-21
 

@@ -316,7 +316,7 @@ run_rsync() {   # label src dst [zusaetzliche Optionen ...]
   while :; do
     # Lebenszeichen fuer den Haenger-Waechter. Ohne die Sperr-Datei (fd 9): ein
     # nachlaufendes sleep darf die naechste Rueckholung nicht blockieren.
-    ( exec 9>&-; while sleep "$HEARTBEAT"; do say "laeuft: $label"; done ) &
+    ( exec 9>&- 2>/dev/null; while sleep "$HEARTBEAT"; do say "laeuft: $label"; done ) &
     hb=$!
     rc=0
     # Im Hintergrund + wait: ein Abbruch-Signal greift sofort (der Trap eines
@@ -324,7 +324,7 @@ run_rsync() {   # label src dst [zusaetzliche Optionen ...]
     ${PRIO[@]+"${PRIO[@]}"} rsync "${RS_OPTS[@]}" "$@" -e "$SSH_CMD" "$src" "$dst" &
     wait "$!" || rc=$?
     pkill -P "$hb" 2>/dev/null || true
-    kill "$hb" 2>/dev/null || true; wait "$hb" 2>/dev/null || true
+    { kill "$hb"; wait "$hb"; } 2>/dev/null || true   # ohne "Beendet"-Meldung im Protokoll
     if (( rc == 0 )); then return 0; fi
     # 23/24 sind bei einer Rueckholung kein Erfolg: es fehlen Dateien.
     case "$rc" in
@@ -553,8 +553,11 @@ pbs_smoke() {
   bt="$(jq -r '."backup-time"' <<<"$smallest")"; ns="$(jq -r '.ns' <<<"$smallest")"
   [[ -n "$ns" ]] && nsarg=(--ns "$ns")
   say "PBS: Stichprobe – pruefe Sicherung ${ns:+$ns/}$t/$i ($(jq -r '.size' <<<"$smallest") Bytes)"
+  # --ignore-verified false: auch eine kuerzlich gepruefte Sicherung wirklich lesen
+  # (sonst meldet PBS nur "SKIPPED: recently verified", Live-Test 2026-12-21)
   upid="$(pbs proxmox-backup-debug api create "/admin/datastore/$PBS_STORE/verify" "${nsarg[@]}" \
-          --backup-type "$t" --backup-id "$i" --backup-time "$bt" --output-format json 2>/dev/null | jq -r '.' 2>/dev/null || true)"
+          --backup-type "$t" --backup-id "$i" --backup-time "$bt" --ignore-verified false \
+          --output-format json 2>/dev/null | jq -r '.' 2>/dev/null || true)"
   [[ "$upid" == UPID:* ]] || { say "FEHLER: Pruefung liess sich nicht starten"; return 1; }
   while (( waited <= VERIFY_WAIT )); do
     st="$(pbs proxmox-backup-debug api get "/nodes/localhost/tasks/$upid/status" --output-format json 2>/dev/null || true)"

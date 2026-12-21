@@ -243,6 +243,8 @@ check "Sicherungs-Snapshot enthaelt alten Stand" same "$T/before/BackupPC" "$T/m
 check "keine Uebertragung bei laufendem Dienst" bash -c '! grep "^xfer" "$T/events" | grep -q running'
 check "Dienste gestoppt und wieder gestartet" bash -c 'grep -q bpc-stop "$T/events" && grep -q bpc-start "$T/events" && grep -q pbs-stop "$T/events" && grep -q pbs-start "$T/events"'
 check "PBS-Stichprobe: kleinste Sicherung geprueft" grep -q "backup-id 108" "$T/events"
+check "Stichprobe liest wirklich (--ignore-verified false)" grep -q "backup-id 108.*--ignore-verified false" "$T/events"
+check "keine Job-Meldungen (Beendet/Terminated) im Protokoll" bash -c '! grep -qE "^(Beendet|Terminated)" "$T/out.log"'
 check "Sperre nach Erfolg aufgehoben" bash -c '[ ! -f "$T/state/backup-blocked" ]'
 
 # 3) Zurueckrollen auf den Stand davor
