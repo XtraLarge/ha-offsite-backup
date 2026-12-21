@@ -37,7 +37,7 @@ extract() {
   ' "$TARGET"
 }
 
-for fn in snapshot_subpath snapshot_children_guard; do
+for fn in snapshot_subpath snapshot_children_guard resolve_strict_dir; do
   grep -q "^${fn}() {" "$TARGET" || { echo "FAIL [setup] $fn fehlt in $TARGET"; exit 1; }
 done
 
@@ -46,6 +46,7 @@ LIB="$WORK/lib.sh"
   echo 'run_root() { "$@"; }'
   extract snapshot_subpath
   extract snapshot_children_guard
+  extract resolve_strict_dir
 } > "$LIB"
 
 # --- 1. snapshot_subpath -------------------------------------------------------
@@ -101,7 +102,6 @@ rm -f "$WORK/fail"
 line_of() { grep -n -F -- "$1" "$TARGET" | head -1 | cut -d: -f1; }
 L_CHECK="$(line_of 'snapshot_children_guard "$C_DS"')"
 L_CREATE="$(line_of 'run_root zfs snapshot "${ds}@${SNAPSHOT_PREFIX}_${SNAP_TS}"')"
-L_MAIN="$(line_of 'RESUME_SRC_KEY="$S_DEST" run_rsync_parallel')"
 if [[ -n "$L_CHECK" && -n "$L_CREATE" && "$L_CHECK" -lt "$L_CREATE" ]]; then
   ok "quelle" "Pruefung (Z. $L_CHECK) vor dem Anlegen der Snapshots (Z. $L_CREATE)"
 else
@@ -112,7 +112,7 @@ if sed -n "${L_CHECK},$((L_CHECK+3))p" "$TARGET" | grep -q 'exit 1'; then
 else
   bad "quelle" "Pruefung bricht nicht ab"
 fi
-if grep -q 'SNAP_DIR="$MP/.zfs/snapshot/$SNAP${S_SUB:+/$S_SUB}"' "$TARGET" \
+if grep -q -F 'SNAP_DIR="$(resolve_strict_dir "$MP/.zfs/snapshot/$SNAP" "$S_SUB")"' "$TARGET" \
    && grep -q 'run_rsync_parallel "$SNAP_DIR/"' "$TARGET" \
    && grep -q 'run_rsync "$SNAP_DIR/"' "$TARGET"; then
   ok "quelle" "Hauptschleife kopiert aus SNAP_DIR mit Unterpfad (parallel und seriell)"
@@ -124,11 +124,25 @@ if grep -q -F '"$MP/.zfs/snapshot/$SNAP/"' "$TARGET"; then
 else
   ok "quelle" "kein Aufruf ohne Unterpfad mehr"
 fi
-if sed -n "$((L_MAIN-6)),${L_MAIN}p" "$TARGET" | grep -q -F 'if ! run_root test -d "$SNAP_DIR"; then'; then
-  ok "quelle" "Unterordner muss im Snapshot existieren"
+if grep -q -F 'C_DIR="$(resolve_strict_dir "$C_MP" "$C_SUB")"' "$TARGET" \
+   && grep -q -F 'snapshot_children_guard "$C_DS" "$C_DIR"' "$TARGET"; then
+  ok "quelle" "Vorabpruefung loest den Live-Pfad streng auf, Guard auf aufgeloestem Pfad"
 else
-  bad "quelle" "keine Pruefung, ob der Unterordner im Snapshot existiert"
+  bad "quelle" "Vorabpruefung ohne strenge Aufloesung"
 fi
+
+# --- 4. resolve_strict_dir (echte Ordner und Links, ohne root) -------------------
+R="$WORK/r"; mkdir -p "$R/snap/PBS/NAS" "$R/live/data" "$R/snap/real"
+ln -s "$R/live/data" "$R/snap/LINK"
+ln -s real "$R/snap/rel"
+rs() { bash -c "set -euo pipefail; source '$LIB'; resolve_strict_dir \"\$1\" \"\$2\"" _ "$1" "$2" 2>/dev/null; }
+if [[ "$(rs "$R/snap" PBS/NAS)" == "$R/snap/PBS/NAS" ]]; then ok "strikt" "normaler Unterordner"; else bad "strikt" "normaler Unterordner abgewiesen"; fi
+if [[ "$(rs "$R/snap" "")" == "$R/snap" ]]; then ok "strikt" "leerer Unterpfad = Basis"; else bad "strikt" "Basis abgewiesen"; fi
+if ! rs "$R/snap" LINK >/dev/null; then ok "strikt" "absoluter Link nach draussen -> Abbruch"; else bad "strikt" "Link nach draussen zugelassen"; fi
+if ! rs "$R/snap" rel >/dev/null; then ok "strikt" "relativer Link im Snapshot -> Abbruch"; else bad "strikt" "relativer Link zugelassen"; fi
+if ! rs "$R/snap" fehlt >/dev/null; then ok "strikt" "fehlender Ordner -> Abbruch"; else bad "strikt" "fehlender Ordner zugelassen"; fi
+touch "$R/snap/datei"
+if ! rs "$R/snap" datei >/dev/null; then ok "strikt" "Datei statt Ordner -> Abbruch"; else bad "strikt" "Datei zugelassen"; fi
 if bash -n "$TARGET"; then ok "syntax" "backup_nas.sh"; else bad "syntax" "backup_nas.sh"; fi
 
 echo
