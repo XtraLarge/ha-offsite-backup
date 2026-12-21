@@ -129,6 +129,28 @@ if [[ "\$sessions" == *"\$SCREEN_NAME"* ]]; then
   echo "__ALREADY_RUNNING__"
   exit 0
 fi
+# Keine Sicherung waehrend einer Rueckholung und solange eine Rueckholung an den
+# Originalort unvollstaendig ist: sonst spiegelte dieser Lauf einen halben
+# Stand zur Storage Box (--delete). Pruefen und Starten unter der gemeinsamen
+# Sperre mit der Rueckholung, damit beide nicht gleichzeitig durchkommen.
+exec 8>/run/lock/offsite-job.lock
+if ! flock -w 30 8; then
+  echo "__RESTORE_ACTIVE__"
+  exit 0
+fi
+sessions="\$(screen -ls 2>/dev/null || true)"
+if [[ "\$sessions" == *"\$SCREEN_NAME"* ]]; then
+  echo "__ALREADY_RUNNING__"
+  exit 0
+fi
+if [[ "\$sessions" == *".offsite-restore"* ]] || pgrep -f /dev/shm/offsite-restore/restore_nas.sh >/dev/null 2>&1; then
+  echo "__RESTORE_ACTIVE__"
+  exit 0
+fi
+if [[ -f /var/lib/offsite-restore/backup-blocked ]]; then
+  echo "__RESTORE_BLOCKED__ \$(cut -d' ' -f1 /var/lib/offsite-restore/backup-blocked)"
+  exit 0
+fi
 
 rm -rf "\$RUNDIR"
 mkdir -p "\$RUNDIR"
@@ -160,7 +182,9 @@ export SNAPSHOT_PREFIX='${SNAPSHOT_PREFIX}'
 export OFFSITE_SNAPSHOT_KEEP='${OFFSITE_SNAPSHOT_KEEP}'
 export RSYNC_PARALLEL_JOBS='${RSYNC_PARALLEL_JOBS}'
 export RSYNC_LOW_PRIORITY='${RSYNC_LOW_PRIORITY}'
-screen -dmS "\$SCREEN_NAME" bash "\$RUNDIR/nas_bootstrap.sh"
+# 8>&-: die screen-Session darf die Start-Sperre nicht erben, sonst hielte sie
+# sie fuer immer und der Lauf (backup_nas.sh) bekaeme sie nicht.
+screen -dmS "\$SCREEN_NAME" bash "\$RUNDIR/nas_bootstrap.sh" 8>&-
 sleep 1
 sessions="\$(screen -ls 2>/dev/null || true)"
 if [[ "\$sessions" == *"\$SCREEN_NAME"* ]]; then
@@ -175,6 +199,14 @@ echo "$launch_out"
 case "$launch_out" in
   *__ALREADY_RUNNING__*)
     echo "$(date '+%F %T'): Es läuft bereits ein Backup auf der NAS – breche ab."
+    exit 1
+    ;;
+  *__RESTORE_ACTIVE__*)
+    echo "$(date '+%F %T'): Auf der NAS läuft eine Rückholung (Offsite zurückholen) – Backup nicht gestartet."
+    exit 1
+    ;;
+  *__RESTORE_BLOCKED__*)
+    echo "$(date '+%F %T'): Backup gesperrt: eine Rückholung an den Originalort ist unvollständig – im Dashboard unter \"Offsite zurückholen\" fortsetzen oder zurückrollen. Nicht gestartet."
     exit 1
     ;;
   *__STARTED__*)

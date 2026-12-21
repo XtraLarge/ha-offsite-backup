@@ -25,6 +25,9 @@ def check(cond, msg):
 
 # --- 1) bounded Tail -------------------------------------------------------
 tmp = tempfile.mkdtemp()
+import atexit as _atexit  # noqa: E402
+import shutil as _shutil  # noqa: E402
+_atexit.register(_shutil.rmtree, tmp, ignore_errors=True)  # keine Reste in /tmp
 big = os.path.join(tmp, "backup.log")
 with open(big, "w") as f:
     for i in range(100000):

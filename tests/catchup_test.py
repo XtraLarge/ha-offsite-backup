@@ -39,6 +39,9 @@ def check(cond, msg):
 
 
 tmp = tempfile.mkdtemp()
+import atexit as _atexit  # noqa: E402
+import shutil as _shutil  # noqa: E402
+_atexit.register(_shutil.rmtree, tmp, ignore_errors=True)  # keine Reste in /tmp
 api.CATCHUP_MARKER = os.path.join(tmp, "catchup-pending")
 api.ABORT_MARKER = os.path.join(tmp, "aborted-by-user")
 api.PERMANENT_FAIL_MARKER = os.path.join(tmp, "permanent-fail")
@@ -299,7 +302,7 @@ api = api_fresh
 
 
 def run_reset(via_api):
-    d = tempfile.mkdtemp()
+    d = tempfile.mkdtemp(dir=tmp)
     ab, pf = os.path.join(d, "ab"), os.path.join(d, "pf")
     open(ab, "w").close()
     open(pf, "w").close()
