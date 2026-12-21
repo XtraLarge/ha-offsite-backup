@@ -434,6 +434,21 @@ P5="$(jq -n --arg m "$T/mnt/ZPool" --arg id "$ID1" '{id:$id, snapshot:"Snap1", i
 rc=$(rc_of "$ID1" box-side "$P5")
 check "a/b und a_b: beide zurueckgeholt" bash -c '[ '"$rc"' = 0 ] && grep -qx eins "$T/mnt/ZPool/OffsiteRestore/'"$ID1"'/K/a/b/f" && grep -qx zwei "$T/mnt/ZPool/OffsiteRestore/'"$ID1"'/K/a_b/f"'
 
+# 23) Codex-Befund #22: BackupPC-Quelle in einer PBS-Einbindung -> beide stoppen
+reset_world
+P6="$(plan "$ID2" "" | jq '.items |= [.[3] | .service = "backuppc"]')"
+rc=$(rc_of "$ID2" box-orig "$P6")
+check "BackupPC + PBS am selben Ziel: rc=0" [ "$rc" = 0 ] || showlog 30
+check "beide Dienste vor der Uebertragung gestoppt" bash -c 'grep -q bpc-stop "$T/events" && grep -q pbs-stop "$T/events" && ! grep "^xfer" "$T/events" | grep -qE "bpc=running|pbs=running"'
+
+# 24) Codex-Befund #22: symbolische Verknuepfung im Zielpfad -> nichts schreiben
+reset_world
+mkdir -p "$T/mnt/ZPool/Docker/echt"; ln -s "$T/mnt/ZPool/Docker/echt" "$T/mnt/ZPool/Docker/link"
+P7="$(plan "$ID2" "" | jq --arg t "$T/mnt/ZPool/Docker/link/config" '.items |= [.[1] | .target = $t | .snap_rel = "link/config" | .service = ""]')"
+rc=$(rc_of "$ID2" box-orig "$P7")
+check "Zielpfad mit Verknuepfung -> rc=2" [ "$rc" = 2 ] || showlog
+check "nichts geschrieben, keine Sperre" bash -c '[ -z "$(ls -A "$T/mnt/ZPool/Docker/echt")" ] && [ ! -f "$T/state/backup-blocked" ]'
+
 echo
 if (( FAILS > 0 )); then echo "$FAILS Fehler"; exit 1; fi
 echo "Alle Pruefungen bestanden"

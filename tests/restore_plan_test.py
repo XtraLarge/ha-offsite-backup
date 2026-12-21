@@ -138,6 +138,30 @@ unm["datasets"]["ZPool/BackupPC"]["mounted"] = False
 res = R.build_plan([SRC["pool"]], unm, RID, "", CFG, "orig")
 check(any("nicht eingehängt" in x for x in res["problems"]), "nicht eingehaengtes Dataset -> kein Start am Originalort")
 
+# Codex-Befund #22: BackupPC-Quelle in einer PBS-Einbindung -> beide Dienste
+both = dict(SRC["cfg"], dest="ZPool/PBS/bpc", path="/ZPool/PBS/bpc", recovery="import")
+probe["paths"]["/ZPool/PBS/bpc"] = {"exists": True, "real": "/ZPool/PBS/bpc", "fs_source": "ZPool", "fs_type": "zfs", "fs_target": "/ZPool"}
+res = R.build_plan([both], probe, RID, "", CFG, "orig")
+check(res["plan"]["items"][0]["service"] == "backuppc,pbs" and "BackupPC" in res["rows"][0]["service"]
+      and "Proxmox" in res["rows"][0]["service"], "Ziel gehoert zu BackupPC und PBS -> beide")
+
+# Codex-Befund #22: fehlendes Dataset unter einem Pool mit eigenem Einhaengepunkt
+cust = {"datasets": {"tank": {"mnt": "/mnt/storage", "mounted": True, "avail": 10 * GB, "lref": 0, "used": 0}},
+        "paths": {}, "pbs_binds": []}
+res = R.build_plan([{"dest": "tank/BackupPC", "dataset": "tank/BackupPC", "path": "", "parallel": False}], cust, RID, "", CFG, "orig")
+i0 = res["plan"]["items"][0] if res["plan"]["items"] else {}
+check(i0.get("target") == "/mnt/storage/BackupPC" and i0.get("create_dataset") == "tank/BackupPC",
+      f"fehlendes Dataset erbt den Einhaengepunkt des Vorfahren ({i0.get('target')})")
+cust["datasets"]["tank"]["mnt"] = "legacy"
+res = R.build_plan([{"dest": "tank/BackupPC", "dataset": "tank/BackupPC", "path": ""}], cust, RID, "", CFG, "orig")
+check(res["problems"], "Vorfahr mit legacy-Einhaengepunkt -> abgelehnt")
+
+# Codex-Befund #22: symbolische Verknuepfung im Zielpfad
+probe["paths"]["/ZPool/Docker/backuppc/config"]["real"] = "/ZPool/Docker/echt/config"
+res = R.build_plan([SRC["cfg"]], probe, RID, "", CFG, "orig")
+check(any("symbolische Verknüpfung" in x for x in res["problems"]), "Zielpfad mit Verknuepfung -> abgelehnt")
+probe["paths"]["/ZPool/Docker/backuppc/config"]["real"] = "/ZPool/Docker/backuppc/config"
+
 # --- Start-Verweigerungen ------------------------------------------------------------
 sent = []
 opts = {"offsite_user": "u", "offsite_host": "box", "offsite_port": 23, "offsite_path": "/home",

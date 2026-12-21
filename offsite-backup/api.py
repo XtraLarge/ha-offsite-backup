@@ -2373,7 +2373,7 @@ async function restorePreview() {
   for (const r of d.rows) {
     h += `<tr style="border-top:1px solid #eee"><td style="padding:.25rem .4rem"><code>${esc(r.dest)}</code></td>`
        + `<td style="padding:.25rem .4rem"><code>${esc(mode === 'side' ? r.side : r.target)}</code></td>`
-       + `<td style="padding:.25rem .4rem">${esc(mode === 'orig' && r.service ? r.service + ' wird gestoppt' : (r.service || '–'))}</td>`
+       + `<td style="padding:.25rem .4rem">${esc(mode === 'orig' && r.service ? r.service + ' – wird gestoppt' : (r.service || '–'))}</td>`
        + `<td style="text-align:right;padding:.25rem .4rem">${r.size_gb != null ? esc(r.size_gb) + ' GB' : '?'}</td></tr>`;
   }
   h += '</table>';
