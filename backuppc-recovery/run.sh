@@ -81,10 +81,11 @@ if ! jq -e 'type=="array" and length>0' >/dev/null 2>&1 <<<"$SOURCES_JSON"; then
 fi
 
 # Mount-Wurzel = offsite_path (read-only); im Snapshot-Modus zusätzlich
-# .snapshots/<name> als Pfad-Präfix. Absolut identisch zum bisherigen Verhalten.
+# .zfs/snapshot/<name> als Pfad-Präfix. So liegen die Snapshots auf der Storage Box
+# (live geprüft 2026-12-21, SSH und SFTP); ".snapshots" gibt es dort nicht.
 OFFSITE_SOURCE="$OFFSITE_PATH"
 if [[ -n "$SNAPSHOT_NAME" ]]; then
-  REL_PREFIX=".snapshots/${SNAPSHOT_NAME}"
+  REL_PREFIX=".zfs/snapshot/${SNAPSHOT_NAME}"
   echo "BackupPC Umgebung startet (Snapshot-Modus)"
   echo "  Offsite:  ${OFFSITE_USER}@${OFFSITE_HOST}:${OFFSITE_PORT}"
   echo "  Snapshot: ${SNAPSHOT_NAME}"

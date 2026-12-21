@@ -77,7 +77,7 @@ Beim Start des Add-ons passiert folgendes:
 1. **Benutzer anlegen:** `backuppc` (UID/GID 1000) wird erstellt
 2. **BackupPC einrichten** (nur beim ersten Start): `configure.pl` läuft gegen `/data/backuppc` (lokal, nicht SSHFS – vermeidet `chown`-Probleme)
 3. **SSH-Key schreiben:** `ssh_key_offsite` wird nach `/data/secrets/id_ed25519_offsite` geschrieben
-4. **SSHFS mounten:** `<offsite_user>@<offsite_host>:/home/.snapshots/<snapshot>/ZPool` oder `/home/ZPool` (Live)
+4. **SSHFS mounten:** `<offsite_user>@<offsite_host>:/home/.zfs/snapshot/<snapshot>/ZPool` oder `/home/ZPool` (Live)
 5. **BackupPC-Config importieren** (einmalig pro Snapshot): Config wird von `<mount>/Docker/backuppc/config/` nach `/etc/backuppc/` kopiert
 6. **TopDir setzen:** `$Conf{TopDir}` wird auf `<sshfs-mount>/BackupPC` gesetzt
 7. **lighttpd + BackupPC** via supervisord starten

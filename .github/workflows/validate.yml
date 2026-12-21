@@ -105,6 +105,7 @@ jobs:
           python3 tests/smoke_test.py
           python3 tests/permanent_fail_test.py
           python3 tests/catchup_test.py
+          python3 tests/restore_safety_test.py
       - name: Shell-Tests (rsync-Haertung, Status-Quelle)
         run: |
           bash tests/rsync_chmod_test.sh
