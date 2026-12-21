@@ -243,6 +243,8 @@ check "Sicherungs-Snapshot enthaelt alten Stand" same "$T/before/BackupPC" "$T/m
 check "keine Uebertragung bei laufendem Dienst" bash -c '! grep "^xfer" "$T/events" | grep -q running'
 check "Dienste gestoppt und wieder gestartet" bash -c 'grep -q bpc-stop "$T/events" && grep -q bpc-start "$T/events" && grep -q pbs-stop "$T/events" && grep -q pbs-start "$T/events"'
 check "PBS-Stichprobe: kleinste Sicherung geprueft" grep -q "backup-id 108" "$T/events"
+check "Stichprobe liest wirklich (--ignore-verified false)" grep -q "backup-id 108.*--ignore-verified false" "$T/events"
+check "keine Job-Meldungen (Beendet/Terminated) im Protokoll" bash -c '! grep -qE "^(Beendet|Terminated)" "$T/out.log"'
 check "Sperre nach Erfolg aufgehoben" bash -c '[ ! -f "$T/state/backup-blocked" ]'
 
 # 3) Zurueckrollen auf den Stand davor
@@ -485,6 +487,29 @@ sleep 0.5
 rc=$(rc_of "$ID2" box-orig "$(plan "$ID2" "")")
 check "Sperre belegt -> rc=5, nichts veraendert" bash -c '[ '"$rc"' = 5 ] && diff -r --exclude=.zfs --exclude=OffsiteRestore "$T/before" "$T/mnt/ZPool" >/dev/null && [ ! -f "$T/state/backup-blocked" ]'
 wait
+
+# 29) Eigentuemer: die Box liefert alles mit ihrer uid; nach der Rueckholung
+#     bekommen genau diese Dateien den Eigentuemer aus dem Plan (nur als root pruefbar)
+if [[ "$(id -u)" == 0 ]]; then
+  reset_world
+  echo x > "$BOX/ZPool/Docker/backuppc/config/suid"; chmod 6755 "$BOX/ZPool/Docker/backuppc/config/suid"
+  chown -R 4242:4242 "$BOX"                       # "Box-Benutzer"
+  chmod 6755 "$BOX/ZPool/Docker/backuppc/config/suid"   # chown loescht Setuid/Setgid
+  chown 0:0 "$T/mnt/ZPool/Docker/backuppc/config/stale"
+  P8="$(plan "$ID2" "" | jq '.items |= [.[1] | .owner = "1000:1000" | .service = ""]')"
+  rc=$(rc_of "$ID2" box-orig "$P8")
+  check "Eigentuemer gesetzt rc=0" [ "$rc" = 0 ] || showlog
+  check "zurueckgeholte Dateien gehoeren 1000:1000" bash -c '[ "$(find "$T/mnt/ZPool/Docker/backuppc/config" -printf "%U:%G\n" | sort -u)" = "1000:1000" ]'
+  check "Setuid/Setgid bleiben erhalten (Codex-Befund #23)" bash -c '[ "$(stat -c %a "$T/mnt/ZPool/Docker/backuppc/config/suid")" = 6755 ]'
+  reset_world
+  chown -R 4242:4242 "$BOX"
+  rc=$(rc_of "$ID1" box-side "$(plan "$ID1" Snap1 | jq '.items |= [.[1] | .owner = ""]')")
+  check "ohne Eigentuemer: Hinweis, Box-Eigentuemer bleibt" bash -c '[ '"$rc"' = 0 ] && grep -q "Eigentuemer unbekannt" "$T/out.log" && [ "$(stat -c %u "$T/mnt/ZPool/OffsiteRestore/'"$ID1"'/ZPool/Docker/backuppc/config/config.pl")" = 4242 ]'
+  rc=$(rc_of 20261221-130000 box-orig "$(plan 20261221-130000 "" | jq '.items |= [.[1] | .owner = "1:2:3"]')")
+  check "ungueltiger Eigentuemer -> rc=2" [ "$rc" = 2 ]
+else
+  echo "[SKIP] Eigentuemer-Tests brauchen root"
+fi
 
 echo
 if (( FAILS > 0 )); then echo "$FAILS Fehler"; exit 1; fi

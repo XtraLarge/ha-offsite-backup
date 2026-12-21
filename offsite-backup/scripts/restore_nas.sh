@@ -210,8 +210,10 @@ if [[ -n "$SNAP" ]]; then BOXBASE="$OFFSITE_PATH/.zfs/snapshot/$SNAP"; else BOXB
 valid_abs "$BOXBASE/x" || { die $EX_PRE "ungueltiger Offsite-Pfad '$OFFSITE_PATH'"; }
 
 # Plan-Eintraege einlesen und pruefen.
-I_DEST=(); I_PAR=(); I_SVC=(); I_TGT=(); I_SIDE=(); I_SIDEDS=(); I_SNAPDS=(); I_SNAPREL=(); I_CREATE=(); I_EST=()
-while IFS=$'\t' read -r dest par svc tgt side sideds snapds snaprel create est; do
+I_DEST=(); I_PAR=(); I_SVC=(); I_TGT=(); I_SIDE=(); I_SIDEDS=(); I_SNAPDS=(); I_SNAPREL=(); I_CREATE=(); I_EST=(); I_OWN=()
+while IFS=$'\t' read -r dest par svc tgt side sideds snapds snaprel create est own; do
+  [[ "$own" == "-" ]] && own=""
+  [[ -z "$own" || "$own" =~ ^[0-9]+:[0-9]+$ ]] || { die $EX_PRE "ungueltiger Eigentuemer '$own' im Plan"; }
   [[ "$snapds" == "-" ]] && snapds=""
   [[ "$snaprel" == "-" ]] && snaprel=""
   [[ "$create" == "-" ]] && create=""
@@ -230,13 +232,14 @@ while IFS=$'\t' read -r dest par svc tgt side sideds snapds snaprel create est; 
   [[ "$par" == true || "$par" == false ]] || { die $EX_PRE "parallel muss true/false sein"; }
   [[ "$est" =~ ^[0-9]+$ ]] || est=0
   I_DEST+=("$dest"); I_PAR+=("$par"); I_SVC+=("$svc"); I_TGT+=("$tgt"); I_SIDE+=("$side")
-  I_SIDEDS+=("$sideds"); I_SNAPDS+=("$snapds"); I_SNAPREL+=("$snaprel"); I_CREATE+=("$create"); I_EST+=("$est")
+  I_SIDEDS+=("$sideds"); I_SNAPDS+=("$snapds"); I_SNAPREL+=("$snaprel"); I_CREATE+=("$create"); I_EST+=("$est"); I_OWN+=("$own")
 done < <(jq -r '.items[] | [.dest, (.parallel|tostring), (if (.service//"")=="" then "-" else .service end),
                  .target, .side, .side_dataset,
                  (if (.snap_dataset//"")=="" then "-" else .snap_dataset end),
                  (if (.snap_rel//"")=="" then "-" else .snap_rel end),
                  (if (.create_dataset//"")=="" then "-" else .create_dataset end),
-                 ((.est_bytes//0)|tostring)] | @tsv' "$PLAN")
+                 ((.est_bytes//0)|tostring),
+                 (if (.owner//"")=="" then "-" else .owner end)] | @tsv' "$PLAN")
 N="${#I_DEST[@]}"
 (( N > 0 )) || { die $EX_PRE "Plan ohne Eintraege"; }
 # Zwei Eintraege duerfen sich nicht ueberlappen (sonst loescht einer den anderen).
@@ -313,7 +316,7 @@ run_rsync() {   # label src dst [zusaetzliche Optionen ...]
   while :; do
     # Lebenszeichen fuer den Haenger-Waechter. Ohne die Sperr-Datei (fd 9): ein
     # nachlaufendes sleep darf die naechste Rueckholung nicht blockieren.
-    ( exec 9>&-; while sleep "$HEARTBEAT"; do say "laeuft: $label"; done ) &
+    ( exec 9>&- 2>/dev/null; while sleep "$HEARTBEAT"; do say "laeuft: $label"; done ) &
     hb=$!
     rc=0
     # Im Hintergrund + wait: ein Abbruch-Signal greift sofort (der Trap eines
@@ -321,7 +324,7 @@ run_rsync() {   # label src dst [zusaetzliche Optionen ...]
     ${PRIO[@]+"${PRIO[@]}"} rsync "${RS_OPTS[@]}" "$@" -e "$SSH_CMD" "$src" "$dst" &
     wait "$!" || rc=$?
     pkill -P "$hb" 2>/dev/null || true
-    kill "$hb" 2>/dev/null || true; wait "$hb" 2>/dev/null || true
+    { kill "$hb"; wait "$hb"; } 2>/dev/null || true   # ohne "Beendet"-Meldung im Protokoll
     if (( rc == 0 )); then return 0; fi
     # 23/24 sind bei einer Rueckholung kein Erfolg: es fehlen Dateien.
     case "$rc" in
@@ -338,6 +341,25 @@ run_rsync() {   # label src dst [zusaetzliche Optionen ...]
 
 # Kollisionsfreier Schluessel je Eintrag (a/b und a_b duerfen nicht zusammenfallen,
 # Codex-Befund zu #22).
+# Die Storage Box speichert keine fremden Eigentuemer: alles kommt mit der
+# uid/gid des Box-Benutzers zurueck (Befund 2026-12-21, Live-Test). Bei einer
+# Uebertragung von der Box setzt rsync deshalb beim Empfang den Eigentuemer aus
+# dem Plan (--chown). rsync setzt die Rechte danach, Setuid/Setgid bleiben so
+# erhalten (ein nachgeschaltetes chown haette sie geloescht, Codex-Befund zu #23).
+owner_opts() {   # Eintrag -> Optionen auf stdout (je Zeile eine)
+  local i="$1"
+  is_remote || return 0
+  [[ -n "${I_OWN[$i]}" ]] && printf '%s\n' "--chown=${I_OWN[$i]}"
+  return 0
+}
+owner_hint() {
+  local i="$1"
+  if is_remote && [[ -z "${I_OWN[$i]}" ]]; then
+    say "Hinweis: ${I_DEST[$i]}: Eigentuemer unbekannt – Dateien gehoeren dem Storage-Box-Benutzer"
+  fi
+  return 0
+}
+
 key_of() { printf '%s' "$1" | sha256sum | cut -c1-32; }
 
 # Fortsetzungsstand: bei Live-Quelle ohne Backup-Sperre (box-side vom aktuellen
@@ -349,19 +371,21 @@ is_done() { resume_ok || return 1; [[ -f "$(RES_DIR)/$1" ]] && grep -qxF -- "$2"
 
 # Eintrag i uebertragen: Verzeichnis (mit Spiegel-Loeschung) oder Datei.
 transfer_item() {
-  local i="$1" kind="$2" src dst key
+  local i="$1" kind="$2" src dst key own=()
   src="$(src_of "$i")"; dst="$(dst_of "$i")"; key="$(key_of "${I_DEST[$i]}")"
+  mapfile -t own < <(owner_opts "$i")
+  owner_hint "$i"
   if is_done "$key" "__item__"; then say "[$((i+1))/$N] ${I_DEST[$i]}: bereits fertig (frueherer Lauf)"; return 0; fi
   progress "Uebertragung $((i+1))/$N: ${I_DEST[$i]}"
   if [[ "$kind" == f ]]; then
     mkdir -p "$(dirname "$dst")"
-    run_rsync "${I_DEST[$i]}" "$src" "$dst" || return 1
+    run_rsync "${I_DEST[$i]}" "$src" "$dst" ${own[@]+"${own[@]}"} || return 1
     done_mark "$key" "__item__"; return 0
   fi
   mkdir -p "$dst"
   if [[ "${I_PAR[$i]}" != true ]]; then
     say "[$((i+1))/$N] ${I_DEST[$i]}: $src/ -> $dst/"
-    run_rsync "${I_DEST[$i]}" "$src/" "$dst/" --delete || return 1
+    run_rsync "${I_DEST[$i]}" "$src/" "$dst/" --delete ${own[@]+"${own[@]}"} || return 1
     done_mark "$key" "__item__"; return 0
   fi
 
@@ -389,7 +413,7 @@ transfer_item() {
     fi
   done < <(find "$dst" -mindepth 1 -maxdepth 2 -type d -printf '%P\n')
   say "[$((i+1))/$N] ${I_DEST[$i]}: Struktur-Pass, dann ${#shards[@]} Teile mit $JOBS Streams"
-  run_rsync "${I_DEST[$i]} (Struktur)" "$src/" "$dst/" --delete -f '- /*/*/**' || return 1
+  run_rsync "${I_DEST[$i]} (Struktur)" "$src/" "$dst/" --delete -f '- /*/*/**' ${own[@]+"${own[@]}"} || return 1
   local rc_dir; rc_dir="$(mktemp -d "$RUNDIR/shards.XXXXXX")"
   local total="${#shards[@]}" n=0 sh
   for sh in "${shards[@]}"; do
@@ -397,7 +421,7 @@ transfer_item() {
     if is_done "$key" "$sh"; then continue; fi
     while (( $(jobs -rp | wc -l) >= JOBS + 0 )); do wait -n 2>/dev/null || true; done
     (
-      if run_rsync "${I_DEST[$i]}/$sh" "$src/$sh/" "$dst/$sh/" --delete; then
+      if run_rsync "${I_DEST[$i]}/$sh" "$src/$sh/" "$dst/$sh/" --delete ${own[@]+"${own[@]}"}; then
         done_mark "$key" "$sh"
         say "  Teil fertig: $sh"
       else
@@ -529,8 +553,11 @@ pbs_smoke() {
   bt="$(jq -r '."backup-time"' <<<"$smallest")"; ns="$(jq -r '.ns' <<<"$smallest")"
   [[ -n "$ns" ]] && nsarg=(--ns "$ns")
   say "PBS: Stichprobe – pruefe Sicherung ${ns:+$ns/}$t/$i ($(jq -r '.size' <<<"$smallest") Bytes)"
+  # --ignore-verified false: auch eine kuerzlich gepruefte Sicherung wirklich lesen
+  # (sonst meldet PBS nur "SKIPPED: recently verified", Live-Test 2026-12-21)
   upid="$(pbs proxmox-backup-debug api create "/admin/datastore/$PBS_STORE/verify" "${nsarg[@]}" \
-          --backup-type "$t" --backup-id "$i" --backup-time "$bt" --output-format json 2>/dev/null | jq -r '.' 2>/dev/null || true)"
+          --backup-type "$t" --backup-id "$i" --backup-time "$bt" --ignore-verified false \
+          --output-format json 2>/dev/null | jq -r '.' 2>/dev/null || true)"
   [[ "$upid" == UPID:* ]] || { say "FEHLER: Pruefung liess sich nicht starten"; return 1; }
   while (( waited <= VERIFY_WAIT )); do
     st="$(pbs proxmox-backup-debug api get "/nodes/localhost/tasks/$upid/status" --output-format json 2>/dev/null || true)"

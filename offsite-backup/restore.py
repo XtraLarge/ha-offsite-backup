@@ -40,6 +40,7 @@ LOCK_WAIT = 30
 
 ID_RE = re.compile(r"^\d{8}-\d{6}$")
 SNAP_RE = re.compile(r"^[A-Za-z0-9_:-][A-Za-z0-9._:-]*$")
+OWNER_RE = re.compile(r"^\d+:\d+$")
 DS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*(/[A-Za-z0-9_.:-]+)*$")
 
 ACTIONS = ("box-side", "box-orig", "side-orig", "undo", "cleanup")
@@ -227,6 +228,18 @@ def build_plan(sources, probe, rid, snapshot, cfg, mode):
             problems.append(f"{dest}: Nebenablage nicht bestimmbar")
             continue
         service = _service_of(src, target, pbs_binds)
+        # Eigentuemer nach der Rueckholung: Vorgabe der Quelle (owner), sonst der
+        # heutige Eigentuemer des Ziels. Die Storage Box selbst bewahrt ihn nicht.
+        owner = (src.get("owner") or "").strip()
+        if owner and not OWNER_RE.match(owner):
+            problems.append(f"{dest}: Eigentümer '{owner}' ungültig (uid:gid)")
+            continue
+        if not owner:
+            owner = ((ds.get(dataset) or {}).get("owner") if whole and dataset in ds
+                     else (paths.get(target) or {}).get("owner")) or ""
+        if not owner:
+            notes.append(f"{dest}: Eigentümer unbekannt – zurückgeholte Dateien gehören dem Storage-Box-Benutzer "
+                         "(Option owner in backup_sources setzen)")
         est = int((ds.get(dataset) or {}).get("lref") or 0) if whole else 0
         children = sorted(v["mnt"] for n, v in ds.items()
                           if v.get("mounted") and v.get("mnt", "").startswith(target + "/"))
@@ -245,11 +258,11 @@ def build_plan(sources, probe, rid, snapshot, cfg, mode):
             "dest": dest, "parallel": bool(src.get("parallel")), "service": service,
             "target": target, "side": side, "side_dataset": f"{pool}/{SIDE_PARENT}/{rid}",
             "snap_dataset": snap_ds, "snap_rel": snap_rel, "create_dataset": create,
-            "est_bytes": est,
+            "est_bytes": est, "owner": owner,
         })
         rows.append({"dest": dest, "target": target, "side": side,
                      "service": _service_label(service),
-                     "size_gb": round(est / 1024 ** 3, 1) if est else None,
+                     "size_gb": round(est / 1024 ** 3, 1) if est else None, "owner": owner,
                      "exists": existed})
     tg = [i["target"] for i in items]
     for a in tg:
@@ -296,6 +309,14 @@ for line in s.splitlines():
     if len(f) < 6: continue
     num = lambda x: int(x) if x.isdigit() else 0
     ds[f[0]] = {"mnt": f[1], "mounted": f[2] == "yes", "avail": num(f[3]), "lref": num(f[4]), "used": num(f[5])}
+for n, v in ds.items():
+    # Eigentuemer des Einhaengepunkts (Vorlage, falls die Quelle keinen vorgibt)
+    if v["mounted"] and v["mnt"].startswith("/"):
+        try:
+            st = os.stat(v["mnt"])
+            v["owner"] = "%d:%d" % (st.st_uid, st.st_gid)
+        except OSError:
+            pass
 out["datasets"] = ds
 paths = {}
 for d, rel in req.get("rel_paths", []):
@@ -308,7 +329,13 @@ for p in req.get("paths", []):
     rc, s = run("findmnt", "-n", "-o", "SOURCE,FSTYPE,TARGET", "--target", q or "/")
     f = s.split() if rc == 0 else []
     # realpath des Pfads (vorhandener Teil aufgeloest): Abweichung = symbolische Verknuepfung
-    paths[p] = {"exists": os.path.lexists(p), "real": os.path.realpath(p), "fs_source": f[0] if len(f) > 0 else "",
+    try:
+        st = os.lstat(p)
+        owner = "%d:%d" % (st.st_uid, st.st_gid)
+    except OSError:
+        owner = ""
+    paths[p] = {"exists": os.path.lexists(p), "real": os.path.realpath(p), "owner": owner,
+                "fs_source": f[0] if len(f) > 0 else "",
                 "fs_type": f[1] if len(f) > 1 else "", "fs_target": f[2] if len(f) > 2 else ""}
 out["paths"] = paths
 def binds(v):
