@@ -177,6 +177,23 @@ check_offsite_token() {
   esac
 }
 
+# Gemeinsame Sperre mit der Rueckholung (restore_nas.sh): Backup und
+# Rueckholung laufen nie gleichzeitig, und solange eine Rueckholung an den
+# Originalort unvollstaendig ist (backup-blocked), spiegelt kein Lauf den halben
+# Stand zur Storage Box. Die Sperre gilt fuer die ganze Laufzeit (Kindprozesse
+# erben sie); die Start-Skripte nehmen sie ebenfalls (Codex-Befund zu #22).
+EXIT_RESTORE_BUSY=76
+OFFSITE_JOB_LOCK="${OFFSITE_JOB_LOCK:-/run/lock/offsite-job.lock}"
+exec 8>"$OFFSITE_JOB_LOCK"
+if ! flock -w "${OFFSITE_JOB_LOCK_WAIT:-120}" 8; then
+  echo "$(date '+%F %T'): ABBRUCH: eine Rueckholung (Offsite zurueckholen) laeuft – kein Offsite-Lauf"
+  exit "$EXIT_RESTORE_BUSY"
+fi
+if [[ -f "${RESTORE_BLOCK_FILE:-/var/lib/offsite-restore/backup-blocked}" ]]; then
+  echo "$(date '+%F %T'): ABBRUCH: eine Rueckholung an den Originalort ist unvollstaendig (Backup-Sperre) – kein Offsite-Lauf"
+  exit "$EXIT_RESTORE_BUSY"
+fi
+
 # Auth (ssh-agent + OFFSITE_API_TOKEN) wird vom nas_bootstrap.sh in der
 # screen-Session bereitgestellt und an diesen Prozess vererbt. Hier nur prüfen.
 ensure_packages

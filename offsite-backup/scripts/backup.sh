@@ -131,7 +131,18 @@ if [[ "\$sessions" == *"\$SCREEN_NAME"* ]]; then
 fi
 # Keine Sicherung waehrend einer Rueckholung und solange eine Rueckholung an den
 # Originalort unvollstaendig ist: sonst spiegelte dieser Lauf einen halben
-# Stand zur Storage Box (--delete).
+# Stand zur Storage Box (--delete). Pruefen und Starten unter der gemeinsamen
+# Sperre mit der Rueckholung, damit beide nicht gleichzeitig durchkommen.
+exec 8>/run/lock/offsite-job.lock
+if ! flock -w 30 8; then
+  echo "__RESTORE_ACTIVE__"
+  exit 0
+fi
+sessions="\$(screen -ls 2>/dev/null || true)"
+if [[ "\$sessions" == *"\$SCREEN_NAME"* ]]; then
+  echo "__ALREADY_RUNNING__"
+  exit 0
+fi
 if [[ "\$sessions" == *".offsite-restore"* ]] || pgrep -f /dev/shm/offsite-restore/restore_nas.sh >/dev/null 2>&1; then
   echo "__RESTORE_ACTIVE__"
   exit 0
@@ -171,7 +182,9 @@ export SNAPSHOT_PREFIX='${SNAPSHOT_PREFIX}'
 export OFFSITE_SNAPSHOT_KEEP='${OFFSITE_SNAPSHOT_KEEP}'
 export RSYNC_PARALLEL_JOBS='${RSYNC_PARALLEL_JOBS}'
 export RSYNC_LOW_PRIORITY='${RSYNC_LOW_PRIORITY}'
-screen -dmS "\$SCREEN_NAME" bash "\$RUNDIR/nas_bootstrap.sh"
+# 8>&-: die screen-Session darf die Start-Sperre nicht erben, sonst hielte sie
+# sie fuer immer und der Lauf (backup_nas.sh) bekaeme sie nicht.
+screen -dmS "\$SCREEN_NAME" bash "\$RUNDIR/nas_bootstrap.sh" 8>&-
 sleep 1
 sessions="\$(screen -ls 2>/dev/null || true)"
 if [[ "\$sessions" == *"\$SCREEN_NAME"* ]]; then
