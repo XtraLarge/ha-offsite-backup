@@ -576,7 +576,8 @@ snapshot_subpath() {
 # --delete wuerde sie am Ziel loeschen (z. B. dataset ZPool ohne path: dann
 # waeren BackupPC, Image usw. leer). Deshalb Abbruch vor dem ersten Snapshot.
 snapshot_children_guard() {
-  local ds="$1" srcdir="${2%/}" list name mp
+  local ds="$1" srcdir="$2" list name mp
+  [[ "$srcdir" == "/" ]] || srcdir="${srcdir%/}"
   if ! list="$(run_root zfs list -H -o name,mountpoint -r -t filesystem "$ds")"; then
     echo "zfs list fuer $ds fehlgeschlagen" >&2
     return 1
@@ -584,7 +585,7 @@ snapshot_children_guard() {
   while IFS=$'\t' read -r name mp; do
     [[ -z "$name" || "$name" == "$ds" ]] && continue
     case "$mp" in none|legacy|-|"") continue ;; esac
-    if [[ "${mp%/}" == "$srcdir" || "${mp%/}" == "$srcdir"/* ]]; then
+    if [[ "$srcdir" == "/" || "${mp%/}" == "$srcdir" || "${mp%/}" == "$srcdir"/* ]]; then
       echo "Unter-Dataset $name (Mountpoint $mp) liegt im kopierten Bereich $srcdir" >&2
       return 1
     fi
@@ -602,19 +603,34 @@ snapshot_children_guard() {
 # Unterpfads ein symbolischer Link ist: Ein Link (z. B. PBS -> /ZPool/data) wuerde
 # aus dem Snapshot herausfuehren und unbemerkt LIVE-Daten kopieren (Codex-Befund
 # zu #20). rc 1, wenn der Ordner fehlt oder der aufgeloeste Pfad abweicht.
+# Pfad + Unterpfad zusammensetzen; "/" bleibt "/" (Dataset auf / eingehaengt,
+# Codex-Befund zu #20), kein doppelter Schraegstrich.
+join_path() {
+  local base="$1" sub="$2"
+  [[ "$base" == "/" ]] || base="${base%/}"
+  if [[ -z "$sub" ]]; then
+    printf '%s' "$base"
+  elif [[ "$base" == "/" ]]; then
+    printf '/%s' "$sub"
+  else
+    printf '%s/%s' "$base" "$sub"
+  fi
+}
+
 resolve_strict_dir() {
-  local base="${1%/}" sub="$2" want real breal
-  if ! breal="$(run_root realpath -e -- "$base")"; then
+  local base="$1" sub="$2" path want real breal
+  path="$(join_path "$base" "$sub")"
+  if ! breal="$(run_root realpath -e -- "$(join_path "$base" "")")"; then
     echo "$base existiert nicht" >&2
     return 1
   fi
-  want="$breal${sub:+/$sub}"
-  if ! real="$(run_root realpath -e -- "$base${sub:+/$sub}")"; then
-    echo "$base${sub:+/$sub} existiert nicht" >&2
+  want="$(join_path "$breal" "$sub")"
+  if ! real="$(run_root realpath -e -- "$path")"; then
+    echo "$path existiert nicht" >&2
     return 1
   fi
   if [[ "$real" != "$want" ]]; then
-    echo "$base${sub:+/$sub} fuehrt ueber einen symbolischen Link nach $real" >&2
+    echo "$path fuehrt ueber einen symbolischen Link nach $real" >&2
     return 1
   fi
   if ! run_root test -d "$real"; then
@@ -657,7 +673,7 @@ for ((i=0; i<NUM_CHECK; i++)); do
     echo "$(date '+%F %T'): FEHLER: Mountpoint $C_MP von $C_DS nicht erreichbar (dest=$C_DEST)"
     exit 1
   fi
-  C_DIR="$C_MPR${C_SUB:+/$C_SUB}"
+  C_DIR="$(join_path "$C_MPR" "$C_SUB")"
   if ! snapshot_children_guard "$C_DS" "$C_DIR"; then
     echo "$(date '+%F %T'): FEHLER: Snapshot-Quelle $C_DS${C_SUB:+ (path $C_SUB)} enthaelt Unter-Datasets – mit path auf einen Ordner ohne Unter-Datasets begrenzen (dest=$C_DEST)"
     exit 1
