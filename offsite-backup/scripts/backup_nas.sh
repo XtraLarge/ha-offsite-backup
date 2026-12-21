@@ -650,6 +650,11 @@ for ((i=0; i<NUM_CHECK; i++)); do
   C_PATH="$(jq -r '.path // ""' <<<"$C_ENTRY")"
   C_DEST="$(jq -r '.dest' <<<"$C_ENTRY")"
   [[ -z "$C_DS" ]] && continue   # meldet die Hauptschleife als Fehler
+  # In einer frueheren Etappe fertig uebertragen: wird nicht mehr gelesen,
+  # also auch nicht mehr pruefen (Codex-Befund zu #20).
+  if resume_is_done "src" "$C_DEST"; then
+    continue
+  fi
   if ! C_MP="$(run_root zfs get -H -o value mountpoint "$C_DS")"; then
     echo "$(date '+%F %T'): FEHLER: Dataset $C_DS nicht gefunden (dest=$C_DEST)"
     exit 1

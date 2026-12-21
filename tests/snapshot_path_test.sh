@@ -154,6 +154,13 @@ if ! rs "$R/snap" rel >/dev/null; then ok "strikt" "relativer Link im Snapshot -
 if ! rs "$R/snap" fehlt >/dev/null; then ok "strikt" "fehlender Ordner -> Abbruch"; else bad "strikt" "fehlender Ordner zugelassen"; fi
 touch "$R/snap/datei"
 if ! rs "$R/snap" datei >/dev/null; then ok "strikt" "Datei statt Ordner -> Abbruch"; else bad "strikt" "Datei zugelassen"; fi
+L_DONE="$(line_of 'if resume_is_done "src" "$C_DEST"; then')"
+L_RES="$(line_of 'resolve_strict_dir "$C_BASE" "$C_SUB"')"
+if [[ -n "$L_DONE" && -n "$L_RES" && "$L_DONE" -lt "$L_RES" ]]; then
+  ok "quelle" "Vorabpruefung ueberspringt bereits fertige Quellen (Fortsetzung)"
+else
+  bad "quelle" "Vorabpruefung prueft auch fertige Quellen ($L_DONE/$L_RES)"
+fi
 if bash -n "$TARGET"; then ok "syntax" "backup_nas.sh"; else bad "syntax" "backup_nas.sh"; fi
 
 echo
