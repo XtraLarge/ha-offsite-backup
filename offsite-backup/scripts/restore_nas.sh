@@ -49,6 +49,7 @@ ZFS="${ZFS_BIN:-zfs}"
 PCT="${PCT_BIN:-pct}"
 DOCKER="${DOCKER_BIN:-docker}"
 PGREP="${PGREP_BIN:-pgrep}"
+FINDMNT="${FINDMNT_BIN:-findmnt}"
 PVE_LXC_DIR="${PVE_LXC_DIR:-/etc/pve/lxc}"
 SVC_WAIT="${RESTORE_SVC_WAIT:-300}"
 SVC_POLL="${RESTORE_SVC_POLL:-5}"
@@ -558,6 +559,35 @@ svc_start() {
   fi
 }
 
+# Dienst-Zuordnung zur Laufzeit pruefen: ein Ziel, das der PBS-Container
+# einbindet, gehoert zum PBS – auch wenn der Plan (z. B. bei fehlendem
+# PBS-Container erstellt) nichts davon wusste (Codex-Befund zu #22).
+pbs_binds() {
+  local f="$PVE_LXC_DIR/$PBS_VMID.conf" line src
+  [[ -f "$f" ]] || return 0
+  while IFS= read -r line; do
+    [[ "$line" == \[* ]] && break      # Snapshot-Abschnitte gehoeren nicht zur aktuellen Konfiguration
+    case "$line" in
+      lxc.mount.entry:*) src="$(awk '{print $2}' <<<"$line")" ;;
+      mp[0-9]*:*) src="${line#*:}"; src="${src# }"; src="${src%%,*}" ;;
+      *) continue ;;
+    esac
+    [[ "$src" == /* ]] && printf '%s\n' "${src%/}"
+  done < "$f"
+}
+if (( PBS_VMID > 0 )) && [[ "$ACTION" =~ ^(box-orig|side-orig|undo)$ ]]; then
+  [[ -d "$PVE_LXC_DIR" ]] || die $EX_PRE "PVE-Konfiguration ($PVE_LXC_DIR) nicht lesbar – Dienst-Zuordnung nicht pruefbar"
+  while IFS= read -r b; do
+    [[ -n "$b" ]] || continue
+    for ((i = 0; i < N; i++)); do
+      if [[ "${I_SVC[$i]}" != pbs ]] && { under "$b" "${I_TGT[$i]}" || under "${I_TGT[$i]}" "$b"; }; then
+        say "Hinweis: ${I_DEST[$i]} liegt in der Einbindung $b des PBS-Containers – PBS wird mit gestoppt"
+        I_SVC[i]=pbs
+      fi
+    done
+  done < <(pbs_binds)
+fi
+
 SERVICES=()
 for s in backuppc pbs; do
   for ((i = 0; i < N; i++)); do [[ "${I_SVC[$i]}" == "$s" ]] && { SERVICES+=("$s"); break; }; done
@@ -592,6 +622,33 @@ check_children() {
     done
   done < <("$ZFS" list -H -t filesystem -o name,mountpoint 2>/dev/null)
   return 0
+}
+
+fs_of() { "$FINDMNT" -n -o SOURCE --target "$1" 2>/dev/null | head -n1; }
+nearest_existing() {
+  local p="$1"
+  while [[ "$p" != / && ! -e "$p" ]]; do p="${p%/*}"; [[ -n "$p" ]] || p=/; done
+  printf '%s' "$p"
+}
+ds_mounted() { [[ "$("$ZFS" get -H -o value mounted "$1" 2>/dev/null)" == yes ]]; }
+# Das Ziel muss auf dem eingehaengten Dataset liegen, dessen Snapshot schuetzt –
+# sonst schriebe rsync ins uebergeordnete Dateisystem (Codex-Befund zu #22).
+target_on() {   # Ziel Dataset
+  local t="$1" d="$2"
+  ds_mounted "$d" || { say "FEHLER: Dataset $d ist nicht eingehaengt"; return 1; }
+  [[ "$(fs_of "$(nearest_existing "$t")")" == "$d" ]] || { say "FEHLER: $t liegt nicht auf dem Dateisystem $d"; return 1; }
+}
+check_mounts() {
+  local i d want
+  for ((i = 0; i < N; i++)); do
+    [[ "${KINDS[$i]}" == "-" ]] && continue
+    d="${I_SNAPDS[$i]}"
+    [[ -n "$d" ]] || continue          # Neuanlage: Pruefung nach dem Anlegen
+    ds_exists "$d" || { say "FEHLER: Dataset $d fehlt"; return 1; }
+    want="$(ds_mnt "$d")"; [[ -n "${I_SNAPREL[$i]}" ]] && want="$want/${I_SNAPREL[$i]}"
+    [[ "$want" == "${I_TGT[$i]}" ]] || { say "FEHLER: ${I_TGT[$i]} passt nicht zum Dataset $d ($want)"; return 1; }
+    target_on "${I_TGT[$i]}" "$d" || return 1
+  done
 }
 
 set_block() {
@@ -652,6 +709,7 @@ do_to_orig() {   # box-orig | side-orig | undo
   fi
   check_sources || exit $EX_PRE
   check_children || exit $EX_PRE
+  check_mounts || exit $EX_PRE
   set_block || exit $EX_PRE
 
   progress "Dienste stoppen"
@@ -695,6 +753,7 @@ do_to_orig() {   # box-orig | side-orig | undo
         say "Dataset angelegt: $c (war nicht vorhanden)"
       fi
       [[ "$(ds_mnt "$c")" == "${I_TGT[$i]}" ]] || { die $EX_PRE "$c ist nicht unter ${I_TGT[$i]} eingehaengt"; }
+      target_on "${I_TGT[$i]}" "$c" || exit $EX_PRE
     done
   fi
 

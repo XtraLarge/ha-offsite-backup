@@ -46,7 +46,8 @@ case "$cmd" in
   get)
     prop="${*: -2:1}"; n="${*: -1}"
     exists "$n" || exit 1
-    case "$prop" in mountpoint) mnt_of "$n" ;; available) echo "${FZ_AVAIL:-1000000000000}" ;; *) echo - ;; esac; exit 0 ;;
+    case "$prop" in mountpoint) mnt_of "$n" ;; available) echo "${FZ_AVAIL:-1000000000000}" ;;
+      mounted) if grep -qxF -- "$n" "$T/unmounted" 2>/dev/null; then echo no; else echo yes; fi ;; *) echo - ;; esac; exit 0 ;;
   create)
     n="${*: -1}"; exists "$n" && exit 1
     path=""; IFS=/ read -ra parts <<<"$n"
@@ -82,6 +83,16 @@ if [[ -n "${SLOW_MATCH:-}" && "$*" == *"$SLOW_MATCH"* ]]; then sleep 31.5; fi
 exec "$@"
 EOF
 
+# findmnt: laengster eingehaengter Einhaengepunkt, der den Pfad enthaelt
+cat > "$FAKE/findmnt" <<'EOF'
+#!/usr/bin/env bash
+p="${*: -1}"; best=""; bm=""
+while IFS=$'\t' read -r n m; do
+  grep -qxF -- "$n" "$T/unmounted" 2>/dev/null && continue
+  if [[ "$p" == "$m" || "$p" == "$m"/* ]] && (( ${#m} > ${#bm} )); then best="$n"; bm="$m"; fi
+done < "$FZ_DB"
+[[ -n "$best" ]] && echo "$best"
+EOF
 REAL_RSYNC="$(command -v rsync)"; export REAL_RSYNC
 mkdir -p "$FAKE/bin"
 cat > "$FAKE/bin/rsync" <<'EOF'
@@ -153,7 +164,9 @@ reset_world() {
   "$FAKE/zfs" create ZPool/BackupPC; "$FAKE/zfs" create ZPool/Docker
   echo running > "$T/bpc.state"; echo running > "$T/pbs.state"; echo running > "$T/ct/901"
   echo "100 /usr/bin/perl /usr/local/BackupPC/bin/BackupPC" > "$T/procs"
-  : > "$T/pve/lxc/901.conf"; : > "$T/events"
+  printf 'hostname: pbs\nlxc.mount.entry: %s PBS none defaults,bind,create=file\n[vorher]\nlxc.mount.entry: /alt PBS none bind\n' \
+    "$T/mnt/ZPool/PBS" > "$T/pve/lxc/901.conf"
+  : > "$T/events"; rm -f "$T/unmounted"
   # Offsite-Kopie (Snapshot Snap1) und aktueller Stand
   local b="$BOX/.zfs/snapshot/Snap1/ZPool"
   mkdir -p "$b/BackupPC/cpool/00/aa" "$b/BackupPC/cpool/01" "$b/BackupPC/pc/host1/5" "$b/Docker/backuppc/config" "$b/PBS/NAS/.chunks/0000"
@@ -192,7 +205,7 @@ run() {   # id action [plan-json] -> rc
   ${RUN_PREFIX:-} env PATH="$FAKE/bin:$PATH" RUNDIR="$T/run" RESTORE_STATE_ROOT="$T/state" RESTORE_ID="$id" RESTORE_ACTION="$action" \
     OFFSITE_USER=u OFFSITE_HOST=box OFFSITE_PATH="$BOX" RESTORE_SSH="$FAKE/ssh" RSYNC_PARALLEL_JOBS=2 \
     RSYNC_LOW_PRIORITY=false BPC_VMID=0 BPC_CONTAINER=backuppc-backuppc PBS_VMID=901 PBS_STORE=NAS \
-    ZFS_BIN="$FAKE/zfs" PCT_BIN="$FAKE/pct" DOCKER_BIN="$FAKE/docker" PGREP_BIN="$FAKE/pgrep" PVE_LXC_DIR="$T/pve/lxc" \
+    ZFS_BIN="$FAKE/zfs" FINDMNT_BIN="$FAKE/findmnt" PCT_BIN="$FAKE/pct" DOCKER_BIN="$FAKE/docker" PGREP_BIN="$FAKE/pgrep" PVE_LXC_DIR="$T/pve/lxc" \
     RESTORE_SVC_WAIT=2 RESTORE_SVC_POLL=1 RESTORE_RSYNC_RETRIES=0 RESTORE_RETRY_SLEEP=0 RESTORE_HEARTBEAT=30 \
     bash "$ENGINE" > "$T/out.log" 2>&1
   local rc=$?
@@ -384,6 +397,22 @@ check "alter Stand wieder da" bash -c 'grep -qx changed "$T/mnt/ZPool/BackupPC/c
 rc=$(rc_of "$ID1" side-orig)
 check "erneutes Umschalten rc=0" [ "$rc" = 0 ] || showlog 30
 check "erneutes Umschalten hat wirklich uebertragen" same "$BOX/.zfs/snapshot/Snap1/ZPool/BackupPC" "$T/mnt/ZPool/BackupPC"
+
+# 19) Codex-Befund #22: Plan ohne Dienst, Ziel liegt aber in der Einbindung des
+#     PBS-Containers -> PBS wird zur Laufzeit erkannt und gestoppt
+reset_world
+P4="$(plan "$ID2" "" | jq '.items |= [.[3] | .service = ""]')"
+rc=$(rc_of "$ID2" box-orig "$P4")
+check "PBS-Ziel ohne Dienst im Plan: rc=0" [ "$rc" = 0 ] || showlog 30
+check "PBS zur Laufzeit erkannt, vor der Uebertragung gestoppt" bash -c 'grep -q "PBS wird mit gestoppt" "$T/out.log" && grep -q pbs-stop "$T/events" && ! grep "^xfer" "$T/events" | grep -q "pbs=running"'
+check "alte Einbindung aus einem Snapshot-Abschnitt zaehlt nicht" bash -c '! grep -q "Einbindung /alt" "$T/out.log"'
+
+# 20) Codex-Befund #22: Dataset vorhanden, aber nicht eingehaengt -> nichts schreiben
+reset_world
+echo ZPool/BackupPC > "$T/unmounted"
+rc=$(rc_of "$ID2" box-orig "$(plan "$ID2" "")")
+check "nicht eingehaengtes Ziel-Dataset -> rc=2" [ "$rc" = 2 ] || showlog
+check "nichts geschrieben, keine Sperre, keine Snapshots" bash -c 'same() { diff -r --exclude=.zfs --exclude=OffsiteRestore "$1" "$2" >/dev/null; }; same "$T/before" "$T/mnt/ZPool" && [ ! -f "$T/state/backup-blocked" ] && ! grep -q "^snapshot" "$T/events"'
 
 echo
 if (( FAILS > 0 )); then echo "$FAILS Fehler"; exit 1; fi

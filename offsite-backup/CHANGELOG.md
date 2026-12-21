@@ -32,6 +32,10 @@
   zusätzlich gezielt (`agent.pid`).
 - Kein Backup während einer Rückholung und solange eine Rückholung an den
   Originalort unvollständig ist (Add-on und Start-Skript auf dem ZFS-Host).
+- Vor jedem Schreiben an den Originalort prüft die Rückholung zur Laufzeit: das
+  Ziel liegt auf dem eingehängten Dataset, dessen Snapshot schützt; Ziele in einer
+  Einbindung des PBS-Containers stoppen den PBS, auch wenn der gespeicherte Plan
+  nichts davon wusste. PBS gilt nur als gestoppt, wenn Proxy und Backend aus sind.
 
 ### Tests
 - `tests/restore_engine_test.sh` (Rückhol-Maschine gegen Attrappen, inkl.

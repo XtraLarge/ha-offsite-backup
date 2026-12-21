@@ -121,6 +121,23 @@ res = R.build_plan([SRC["cfg"]], own, RID, "", CFG, "side")
 check(res["plan"]["items"][0]["side"] == f"/srv/restore/{RID}/ZPool/Docker/backuppc/config",
       "eigener Einhaengepunkt von OffsiteRestore wird beachtet")
 
+# Codex-Befund #22: Pfad relativ zum Dataset (vom Backup unterstuetzt)
+relsrc = dict(SRC["pbs"], path="PBS/NAS")
+res = R.build_plan([relsrc], probe, RID, "", CFG, "orig")
+i0 = res["plan"]["items"][0] if res["plan"]["items"] else {}
+check(not res["problems"] and i0.get("target") == "/ZPool/PBS/NAS" and i0.get("snap_rel") == "PBS/NAS"
+      and i0.get("service") == "pbs", f"relativer Pfad wird gegen das Dataset aufgeloest ({res['problems']})")
+check(R._rel_paths([relsrc]) == [["ZPool", "PBS/NAS"]] and R._candidate_paths([relsrc]) == [],
+      "Sonde bekommt den relativen Pfad zur Aufloesung")
+res = R.build_plan([dict(relsrc, path="../etc")], probe, RID, "", CFG, "orig")
+check(res["problems"], "relativer Pfad mit .. -> abgelehnt")
+
+# Codex-Befund #22: Dataset vorhanden, aber nicht eingehaengt
+unm = json.loads(json.dumps(probe))
+unm["datasets"]["ZPool/BackupPC"]["mounted"] = False
+res = R.build_plan([SRC["pool"]], unm, RID, "", CFG, "orig")
+check(any("nicht eingehängt" in x for x in res["problems"]), "nicht eingehaengtes Dataset -> kein Start am Originalort")
+
 # --- Start-Verweigerungen ------------------------------------------------------------
 sent = []
 opts = {"offsite_user": "u", "offsite_host": "box", "offsite_port": 23, "offsite_path": "/home",
