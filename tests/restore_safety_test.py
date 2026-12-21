@@ -171,6 +171,17 @@ check("nas_hetzner_key" not in src.replace("früher: nas_hetzner_key", ""),
 check(not hasattr(api, "start_bppc_restore") and "/api/backuppc_restore" not in src,
       "alter BackupPC-Restore entfernt")
 
+# 3b) Dateien des alten BackupPC-Restores werden beim Start entfernt (keine Reste)
+import tempfile  # noqa: E402
+_d = tempfile.mkdtemp()
+_files = [os.path.join(_d, n) for n in ("s.json", "r.log", "r.log.bak")]
+for _f in _files[:2]:
+    open(_f, "w").close()
+api.OBSOLETE_FILES = tuple(_files)
+api._remove_obsolete_files()
+check(not any(os.path.exists(_f) for _f in _files), "veraltete Dateien entfernt (fehlende stoeren nicht)")
+os.rmdir(_d)
+
 # 4) Snapshot-Pfad
 rec = open(os.path.join(HERE, "..", "backuppc-recovery", "run.sh"), encoding="utf-8").read()
 eng = open(os.path.join(HERE, "..", "offsite-backup", "scripts", "restore_nas.sh"), encoding="utf-8").read()

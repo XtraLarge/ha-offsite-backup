@@ -182,8 +182,9 @@ snap_exists() { "$ZFS" list -H -t snapshot -o name "$1" >/dev/null 2>&1; }
 case "$ACTION" in box-side|box-orig|side-orig|undo|cleanup) ;; *) die $EX_PRE "unbekannte Aktion '$ACTION'" ;; esac
 
 mkdir -p "$STATE_ROOT"; chmod 700 "$STATE_ROOT"
-exec 9>"$STATE_ROOT/.lock"
-if ! flock -n 9; then die $EX_BUSY "es laeuft bereits eine Rueckholung"; fi
+# Gemeinsame Sperre mit dem Backup (backup_nas.sh) fuer die ganze Laufzeit.
+exec 9>"${OFFSITE_JOB_LOCK:-/run/lock/offsite-job.lock}"
+if ! flock -w "${RESTORE_LOCK_WAIT:-120}" 9; then die $EX_BUSY "ein Offsite-Backup oder eine andere Rueckholung laeuft"; fi
 if "$PGREP" -f '/dev/shm/offsite-backup/backup_nas.sh' >/dev/null 2>&1; then
   die $EX_BUSY "ein Offsite-Backup laeuft – Rueckholung erst danach"
 fi

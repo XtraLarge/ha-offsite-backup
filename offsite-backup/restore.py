@@ -34,6 +34,8 @@ LOG_DIR = "/data/logs/restore"
 LOG_KEEP = 40
 SIDE_PARENT = "OffsiteRestore"
 STALL_SECS = 1800
+JOB_LOCK = "/run/lock/offsite-job.lock"   # gemeinsam mit backup.sh/backup_nas.sh
+LOCK_WAIT = 30
 
 ID_RE = re.compile(r"^\d{8}-\d{6}$")
 SNAP_RE = re.compile(r"^[A-Za-z0-9_:-][A-Za-z0-9._:-]*$")
@@ -497,6 +499,9 @@ def _launcher(action, rid, plan, env, with_key):
     parts = [
         "set -euo pipefail", "umask 077", f"R={shlex.quote(RUNDIR)}",
         "command -v screen >/dev/null 2>&1 || { echo __NO_SCREEN__; exit 0; }",
+        # Pruefen und Starten unter der gemeinsamen Sperre mit dem Backup
+        f"exec 8>{shlex.quote(JOB_LOCK)}",
+        f"flock -w {int(LOCK_WAIT)} 8 || {{ echo __LOCK_BUSY__; exit 0; }}",
         's="$(screen -ls 2>/dev/null || true)"',
         'case "$s" in *.offsite-backup*) echo __BACKUP_RUNNING__; exit 0 ;; esac',
         "pgrep -f /dev/shm/offsite-backup/backup_nas.sh >/dev/null 2>&1 && { echo __BACKUP_RUNNING__; exit 0; }",
@@ -518,7 +523,9 @@ def _launcher(action, rid, plan, env, with_key):
         parts.append(f"export {k}={shlex.quote(str(v))}")
     parts += [
         'export RUNDIR="$R" NAS_SCRIPT=restore_nas.sh',
-        f'screen -dmS {SCREEN} bash "$R/nas_bootstrap.sh"',
+        # 8>&-: die Session darf die Start-Sperre nicht erben (sonst bekaeme
+        # restore_nas.sh die gemeinsame Sperre nie)
+        f'screen -dmS {SCREEN} bash "$R/nas_bootstrap.sh" 8>&-',
         "sleep 1",
         f'case "$(screen -ls 2>/dev/null || true)" in *.{SCREEN}*) echo __STARTED__ ;; *) echo __START_FAILED__ ;; esac',
     ]
@@ -597,6 +604,7 @@ def _start_locked(action, rid, dests, snapshot):
         return True, f"{ACTION_LABEL[action]} gestartet (ID {rid})"
     for marker, msg in (("__BACKUP_RUNNING__", "Ein Offsite-Backup läuft – Rückholung erst danach"),
                         ("__ALREADY_RUNNING__", "Es läuft bereits eine Rückholung"),
+                        ("__LOCK_BUSY__", "Ein Offsite-Backup oder eine Rückholung läuft gerade an – bitte gleich erneut versuchen"),
                         ("__NO_SCREEN__", "screen fehlt auf dem ZFS-Host")):
         if marker in out:
             return False, msg

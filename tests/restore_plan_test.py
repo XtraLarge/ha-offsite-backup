@@ -201,13 +201,17 @@ os.makedirs(fake)
 with open(os.path.join(fake, "screen"), "w") as f:
     f.write('#!/usr/bin/env bash\nif [ "$1" = -ls ]; then [ -f "$FAKE_STATE/started" ] && echo "	123.offsite-restore	(Detached)"; '
             '[ -f "$FAKE_STATE/backup" ] && echo "	9.offsite-backup	(Detached)"; exit 0; fi\n'
-            'if [ "$1" = -dmS ]; then env > "$FAKE_STATE/env"; echo "$@" > "$FAKE_STATE/args"; : > "$FAKE_STATE/started"; fi\n')
+            'if [ "$1" = -dmS ]; then env > "$FAKE_STATE/env"; echo "$@" > "$FAKE_STATE/args"; : > "$FAKE_STATE/started"; '
+            # wie der echte screen-Server: ein langlebiger Prozess erbt die offenen Dateien
+            '( sleep 4 >/dev/null 2>&1 & ) ; fi\n')
 with open(os.path.join(fake, "pgrep"), "w") as f:
     f.write("#!/usr/bin/env bash\nexit 1\n")
 for n in ("screen", "pgrep"):
     os.chmod(os.path.join(fake, n), 0o755)
 rundir = os.path.join(tmp, "shm", "offsite-restore")
 R.RUNDIR = rundir
+R.JOB_LOCK = os.path.join(tmp, "job.lock")
+R.LOCK_WAIT = 1
 plan = {"id": RID, "snapshot": "", "items": [{"dest": "ZPool/BackupPC"}]}
 env = R._env({"opts": dict(opts, offsite_user="u'; touch /tmp/pwned; '"), "bpc_vmid": 900, "bpc_container": "backuppc-backuppc",
               "pbs_vmid": 901, "pbs_store": "NAS"}, "box-orig", RID)
@@ -231,6 +235,8 @@ check("RESTORE_ACTION=box-orig" in envtxt and "NAS_SCRIPT=restore_nas.sh" in env
       and f"RUNDIR={rundir}" in envtxt, "Umgebung fuer die Rueckholung gesetzt")
 check("OFFSITE_USER=u'; touch /tmp/pwned; '" in envtxt, "Sonderzeichen kommen unveraendert an")
 check(json.load(open(os.path.join(rundir, "meta.json")))["action"] == "box-orig", "meta.json geschrieben")
+free = subprocess.run(["flock", "-n", R.JOB_LOCK, "true"]).returncode == 0
+check(free, "Session erbt die Start-Sperre nicht (Lauf bekommt sie)")
 # zweiter Start, waehrend die Session laeuft -> abgewiesen, nichts ueberschrieben
 p = run(R._launcher("box-side", RID, None, env, with_key=False))
 check("__ALREADY_RUNNING__" in p.stdout and os.path.exists(os.path.join(rundir, "offsite_key")),
@@ -243,6 +249,23 @@ os.unlink(os.path.join(st, "backup"))
 p = run(R._launcher("undo", RID, None, env, with_key=False))
 check("__STARTED__" in p.stdout and not os.path.exists(os.path.join(rundir, "offsite_key")),
       "lokale Aktion ohne Key gestartet")
+os.unlink(os.path.join(st, "started"))
+# Codex-Befund #22: gemeinsame Sperre belegt (Backup startet gerade) -> kein Start
+holder = subprocess.Popen(["bash", "-c", f"exec 7>{R.JOB_LOCK}; flock 7; sleep 3"])
+import time  # noqa: E402
+time.sleep(0.5)
+p = run(R._launcher("box-side", RID, None, env, with_key=False))
+holder.wait()
+check("__LOCK_BUSY__" in p.stdout and not os.path.exists(os.path.join(st, "started")),
+      "gemeinsame Sperre belegt -> Start abgewiesen")
+# backup.sh-Start und backup_nas.sh nehmen dieselbe Sperre
+bsh = open(os.path.join(HERE, "..", "offsite-backup", "scripts", "backup.sh"), encoding="utf-8").read()
+bnas = open(os.path.join(HERE, "..", "offsite-backup", "scripts", "backup_nas.sh"), encoding="utf-8").read()
+check("exec 8>/run/lock/offsite-job.lock" in bsh and bsh.index("flock -w 30 8") < bsh.index('screen -dmS'),
+      "Backup-Start prueft und startet unter der gemeinsamen Sperre")
+check('OFFSITE_JOB_LOCK="${OFFSITE_JOB_LOCK:-/run/lock/offsite-job.lock}"' in bnas
+      and bnas.index("flock -w") < bnas.index("\nensure_packages\n") and R.JOB_LOCK != "" ,
+      "Backup-Lauf haelt die gemeinsame Sperre fuer seine Laufzeit")
 
 # --- Zustand und Abschluss -------------------------------------------------------------
 check(R._classify({"screen": True, "run": {"rundir": True, "age": 30}}) == "running", "laufend")

@@ -202,7 +202,7 @@ plan() {   # id action-unabhaengiger Plan; $2 = Snapshot
 run() {   # id action [plan-json] -> rc
   local id="$1" action="$2"
   rm -f "$T/run/plan.json"; [[ -n "${3:-}" ]] && printf '%s' "$3" > "$T/run/plan.json"
-  ${RUN_PREFIX:-} env PATH="$FAKE/bin:$PATH" RUNDIR="$T/run" RESTORE_STATE_ROOT="$T/state" RESTORE_ID="$id" RESTORE_ACTION="$action" \
+  ${RUN_PREFIX:-} env PATH="$FAKE/bin:$PATH" OFFSITE_JOB_LOCK="$T/job.lock" RESTORE_LOCK_WAIT="${RESTORE_LOCK_WAIT:-2}" RUNDIR="$T/run" RESTORE_STATE_ROOT="$T/state" RESTORE_ID="$id" RESTORE_ACTION="$action" \
     OFFSITE_USER=u OFFSITE_HOST=box OFFSITE_PATH="$BOX" RESTORE_SSH="$FAKE/ssh" RSYNC_PARALLEL_JOBS=2 \
     RSYNC_LOW_PRIORITY=false BPC_VMID=0 BPC_CONTAINER=backuppc-backuppc PBS_VMID=901 PBS_STORE=NAS \
     ZFS_BIN="$FAKE/zfs" FINDMNT_BIN="$FAKE/findmnt" PCT_BIN="$FAKE/pct" DOCKER_BIN="$FAKE/docker" PGREP_BIN="$FAKE/pgrep" PVE_LXC_DIR="$T/pve/lxc" \
@@ -476,6 +476,15 @@ rc=$(export FAIL_MATCH="/ZPool/BackupPC/cpool/01/"; rc_of "$ID2" box-orig "$(pla
 rc=$(rc_of "$ID2" box-orig)
 check "Snapshot weg -> Fortsetzen rc=2" [ "$rc" = 2 ] || showlog
 check "kein Ersatz-Snapshot, Sperre bleibt" bash -c '! "$T/fake/zfs" list -H -t snapshot -o name "ZPool/BackupPC@pre_restore_'"$ID2"'" >/dev/null && [ -f "$T/state/backup-blocked" ]'
+
+# 28) Codex-Befund #22: gemeinsame Sperre mit dem Backup – haelt ein Backup sie,
+#     startet die Rueckholung nicht
+reset_world
+( flock 7; sleep 4 ) 7>"$T/job.lock" &
+sleep 0.5
+rc=$(rc_of "$ID2" box-orig "$(plan "$ID2" "")")
+check "Sperre belegt -> rc=5, nichts veraendert" bash -c '[ '"$rc"' = 5 ] && diff -r --exclude=.zfs --exclude=OffsiteRestore "$T/before" "$T/mnt/ZPool" >/dev/null && [ ! -f "$T/state/backup-blocked" ]'
+wait
 
 echo
 if (( FAILS > 0 )); then echo "$FAILS Fehler"; exit 1; fi

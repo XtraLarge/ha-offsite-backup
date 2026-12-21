@@ -45,6 +45,7 @@ BUSY_CHECK_SECS = 60        # Prüfabstand (während des Laufs und beim Warten)
 PAUSE_CONFIRM_CHECKS = 2    # BackupPC muss bei so vielen Prüfungen in Folge aktiv sein
 PERMANENT_FAIL_MARKER = "/data/permanent-fail"  # persistenter Stopp fuer Auto-Resume bei permanentem Fehlerbild (z.B. Offsite-Quota voll) – ueberlebt Container-Neustart/OOM
 PERMANENT_FAIL_MARKERS_TXT = ("disk quota exceeded", "quota exceeded", "no space left on device")
+RESTORE_BUSY_RC = "76"   # backup_nas.sh: Rueckholung aktiv/unvollstaendig, Lauf nicht gestartet
 BACKUPPC_BUSY_RC = "75"  # backup_nas.sh: BackupPC aktiv, Lauf nicht gestartet (BackupPC-Sperre)
 BACKUP_STARTED_MARKER = "/data/backup-started-at"  # ISO-Startzeit des AKTUELLEN Laufs (persistent, ueberlebt Neustart); Quelle fuer MQTT/status backup_started_at (#1627/#840)
 # Watchdog / Auto-Resume
@@ -621,6 +622,13 @@ def _finalize_from_nas():
             _mark_permanent_failure(f"Permanenter Offsite-Fehler (rc={ec}, z.B. Storagebox-Quota voll)")
             _write_final_status("failed", reason=f"Permanenter Fehler (Offsite-Quota o.ä., rc={ec}) – Auto-Resume gestoppt, manueller Eingriff nötig")
             log.error("Backup permanent fehlgeschlagen (rc=%s, Quota o.ä.) – Auto-Resume dauerhaft gestoppt (Marker gesetzt)", ec or "?")
+        elif ec == RESTORE_BUSY_RC:
+            if _catchup_enabled():
+                _set_catchup("Rückholung aktiv oder unvollständig")
+                _write_final_status("paused", reason=_catchup_reason())
+            else:
+                _write_final_status("failed", reason="Nicht gestartet: eine Rückholung läuft oder ist unvollständig")
+            log.warning("Offsite-Lauf nicht gestartet: Rückholung aktiv/unvollständig (rc=%s)", ec)
         elif ec == BACKUPPC_BUSY_RC:
             if _catchup_enabled():
                 _set_catchup("BackupPC beim Start aktiv")
@@ -2730,8 +2738,25 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
 
+# Dateien früherer Versionen, die nichts mehr liest (alter BackupPC-Restore, bis 1.18.1)
+OBSOLETE_FILES = ("/data/backuppc_restore_status.json", "/data/logs/backuppc_restore.log",
+                  "/data/logs/backuppc_restore.log.bak")
+
+
+def _remove_obsolete_files():
+    for f in OBSOLETE_FILES:
+        try:
+            os.unlink(f)
+            log.info("Veraltete Datei entfernt: %s", f)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log.warning("Veraltete Datei %s nicht entfernt: %s", f, e)
+
+
 if __name__ == "__main__":
     os.makedirs("/data/logs", exist_ok=True)
+    _remove_obsolete_files()
     if not os.environ.get("SUPERVISOR_TOKEN"):
         log.warning("SUPERVISOR_TOKEN nicht verfügbar — BackupPC-Steuerung deaktiviert")
     start_mqtt()

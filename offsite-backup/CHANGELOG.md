@@ -36,6 +36,10 @@
   Ziel liegt auf dem eingehängten Dataset, dessen Snapshot schützt; Ziele in einer
   Einbindung des PBS-Containers stoppen den PBS, auch wenn der gespeicherte Plan
   nichts davon wusste. PBS gilt nur als gestoppt, wenn Proxy und Backend aus sind.
+- Gemeinsame Sperre auf dem ZFS-Host (/run/lock/offsite-job.lock): Backup- und
+  Rückhol-Start prüfen und starten darunter, beide Läufe halten sie für ihre
+  Laufzeit. Ein Backup, das wegen einer Rückholung nicht startet, endet mit rc 76
+  (Etappen-Modus wartet, statt als Fehler zu zählen).
 
 ### Tests
 - `tests/restore_engine_test.sh` (Rückhol-Maschine gegen Attrappen, inkl.
