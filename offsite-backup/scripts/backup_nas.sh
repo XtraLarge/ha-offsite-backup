@@ -660,7 +660,7 @@ for ((i=0; i<NUM_SRC; i++)); do
       exit 1
     fi
     SNAP_DIR="$MP/.zfs/snapshot/$SNAP${S_SUB:+/$S_SUB}"
-    if [[ ! -d "$SNAP_DIR" ]]; then
+    if ! run_root test -d "$SNAP_DIR"; then
       echo "$(date '+%F %T'): FEHLER: $SNAP_DIR fehlt im Snapshot (dest=$S_DEST)"
       exit 1
     fi
