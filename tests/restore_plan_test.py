@@ -162,6 +162,19 @@ res = R.build_plan([SRC["cfg"]], probe, RID, "", CFG, "orig")
 check(any("symbolische Verknüpfung" in x for x in res["problems"]), "Zielpfad mit Verknuepfung -> abgelehnt")
 probe["paths"]["/ZPool/Docker/backuppc/config"]["real"] = "/ZPool/Docker/backuppc/config"
 
+# Eigentuemer: Vorgabe der Quelle > heutiger Eigentuemer des Ziels > unbekannt (Hinweis)
+own = json.loads(json.dumps(probe))
+own["datasets"]["ZPool/BackupPC"]["owner"] = "1000:1000"
+own["paths"]["/ZPool/Docker/backuppc/config"]["owner"] = "1000:1001"
+res = R.build_plan([SRC["pool"], SRC["cfg"], dict(SRC["vmg"], dest="ZPool/VMGuest", owner="0:100")], own, RID, "", CFG, "side")
+o = {i["dest"]: i["owner"] for i in res["plan"]["items"]}
+check(o.get("ZPool/BackupPC") == "1000:1000" and o.get("ZPool/Docker/backuppc/config") == "1000:1001"
+      and o.get("ZPool/VMGuest") == "0:100", f"Eigentuemer aus Vorgabe bzw. Ziel ({o})")
+res = R.build_plan([SRC["img"]], own, RID, "", CFG, "orig")
+check(any("Eigentümer unbekannt" in n for n in res["notes"]), "fehlendes Ziel ohne Vorgabe -> Hinweis")
+res = R.build_plan([dict(SRC["cfg"], owner="root")], own, RID, "", CFG, "orig")
+check(any("Eigentümer" in x for x in res["problems"]), "ungueltige Eigentuemer-Vorgabe -> abgelehnt")
+
 # --- Start-Verweigerungen ------------------------------------------------------------
 sent = []
 opts = {"offsite_user": "u", "offsite_host": "box", "offsite_port": 23, "offsite_path": "/home",
