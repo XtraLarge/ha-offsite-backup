@@ -62,7 +62,7 @@ What gets backed up and how it is mounted during recovery is driven by a single 
 |-------|---------|
 | `dest` | Target path on the offsite target, relative to `offsite_path` (e.g. `ZPool/BackupPC`) |
 | `dataset` | ZFS dataset to snapshot (empty = no snapshot) |
-| `path` | Source path on the storage host when there is no dataset (e.g. a directory) |
+| `path` | Without snapshot: source path on the storage host (directory or file). With `snapshot: true`: optional sub-folder of the dataset to copy from the snapshot, absolute below the mountpoint (`/ZPool/PBS/NAS`) or relative (`PBS/NAS`); empty = whole dataset. A snapshot source must not contain child datasets in the copied area (they would appear empty) – the run aborts before the first snapshot |
 | `snapshot` | `true` = take a ZFS snapshot before rsync |
 | `parallel` | `true` = transfer a large pool in parallel shards |
 | `recovery` | `topdir` (BackupPC pool) · `import` (copy into container) · `none` (backup only) |
