@@ -461,6 +461,14 @@ rc=$(rc_of "$ID2" box-orig "$(plan "$ID2" "" | jq '.items |= [.[1]]')")
 check "Verzeichnis-Quelle, Ziel ist Datei -> rc=2" [ "$rc" = 2 ] || showlog
 check "Datei unveraendert" grep -qx datei "$T/mnt/ZPool/Docker/backuppc/config"
 
+# 26) Codex-Befund #22: Sicherungs-Snapshot fehlt -> Zurueckrollen verweigert, Sperre bleibt
+reset_world
+rc=$(export FAIL_MATCH="/ZPool/BackupPC/cpool/01/"; rc_of "$ID2" box-orig "$(plan "$ID2" "")")
+"$FAKE/zfs" destroy "ZPool/BackupPC@pre_restore_$ID2"
+rc=$(rc_of "$ID2" undo)
+check "Snapshot fehlt -> Zurueckrollen rc=2" [ "$rc" = 2 ] || showlog
+check "Sperre bleibt" blocked
+
 echo
 if (( FAILS > 0 )); then echo "$FAILS Fehler"; exit 1; fi
 echo "Alle Pruefungen bestanden"

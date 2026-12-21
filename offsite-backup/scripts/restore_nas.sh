@@ -604,8 +604,14 @@ check_sources() {
   KINDS=()
   for ((i = 0; i < N; i++)); do
     if [[ "$ACTION" == undo ]]; then
-      if [[ -z "${I_SNAPDS[$i]}" ]] || ! snap_exists "${I_SNAPDS[$i]}@${SNAP_PREFIX}$ID"; then
-        KINDS+=("-"); continue
+      # Neu angelegtes Dataset: kein Vorzustand, bleibt stehen.
+      if [[ -z "${I_SNAPDS[$i]}" ]]; then KINDS+=("-"); continue; fi
+      # Fehlt der Sicherungs-Snapshot, ist Zurueckrollen nicht moeglich – nicht
+      # ueberspringen (Codex-Befund zu #22: sonst Erfolg + Sperre aufgehoben
+      # trotz halb zurueckgeholter Daten).
+      if ! snap_exists "${I_SNAPDS[$i]}@${SNAP_PREFIX}$ID"; then
+        say "FEHLER: Sicherungs-Snapshot ${I_SNAPDS[$i]}@${SNAP_PREFIX}$ID fehlt – Zurueckrollen von ${I_DEST[$i]} nicht moeglich"
+        return 1
       fi
     fi
     k="$(src_kind "$(src_of "$i")")"
