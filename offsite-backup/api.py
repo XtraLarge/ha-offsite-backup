@@ -1461,7 +1461,7 @@ def _do_pbs_lxc_restore(vzdump_file, pve_node, target_vmid, os_storage,
         tmp_dir = "/tmp/pbs-lxc-restore"
         dump_path = opts.get('pbs_lxc_hetzner_dump_path', 'ZPool/VMGuest/VMBackup/dump')
         if offsite_snapshot:
-            snap_base = f"{offsite_base}/.snapshots/{offsite_snapshot}"
+            snap_base = f"{offsite_base}/.zfs/snapshot/{offsite_snapshot}"
         else:
             snap_base = offsite_base
         vzdump_remote_path = f"{snap_base}/{dump_path}/{vzdump_file}"
@@ -1509,7 +1509,7 @@ set -e
 pct restore {vmid} {vzdump_local} \
   --storage {os_storage} \
   --mp0 {data_mount},mp=/PBS \
-  --force 1 2>&1
+  2>&1
 echo "pct_restore_done:$?"
 """, timeout=1800)
         out = (r.stdout or "") if r else ""
@@ -1555,13 +1555,71 @@ echo "start_done:$?"
         _pbs_lxc_log(f"FEHLER: {e}")
         _pbs_lxc_status_write("error", "", "", str(e))
 
+def _vmid_in_use(vmid):
+    """True/False: ist die VMID irgendwo im Cluster vergeben? None: nicht pruefbar.
+
+    Quelle ist die Cluster-API (pvesh /cluster/resources), nicht das Dateisystem:
+    ist /etc/pve nicht lesbar oder pmxcfs gestoppt, scheitert pvesh mit rc != 0
+    und die Pruefung gilt als nicht moeglich (fail-closed, Codex-Befund zu #21).
+    Eine leere Liste ist gueltig (frisch installierter Cluster nach Totalverlust).
+    """
+    vmid = int(vmid)
+    r = _nas_ssh_long(
+        'out=$(pvesh get /cluster/resources --type vm --output-format json 2>/dev/null); '
+        'rc=$?; printf "%s\\n" "$out"; echo "vmid_check_rc=$rc"', timeout=60)
+    lines = ((r.stdout or "") if r else "").rstrip("\n").split("\n")
+    if lines[-1] != "vmid_check_rc=0":
+        return None
+    try:
+        guests = json.loads("\n".join(lines[:-1]))
+        if not isinstance(guests, list):
+            return None
+        ids = {int(g["vmid"]) for g in guests}
+    except (ValueError, TypeError, KeyError):
+        return None
+    return vmid in ids
+
+
+# Ein Start zur Zeit: die VMID-Pruefung dauert (SSH), und der HTTP-Server ist
+# mehrfaedig. Ohne Sperre kaemen zwei gleichzeitige Anfragen beide durch die
+# Lauf-Pruefung (Codex-Befund zu #21).
+_PBS_LXC_START_LOCK = threading.Lock()
+
+
 def start_pbs_lxc_restore(vzdump_file, pve_node, target_vmid, os_storage,
                            data_zfs_dataset, offsite_pbs_path, offsite_snapshot=""):
+    if not _PBS_LXC_START_LOCK.acquire(blocking=False):
+        return False, "Ein Start läuft bereits"
+    try:
+        return _start_pbs_lxc_restore_locked(vzdump_file, pve_node, target_vmid, os_storage,
+                                             data_zfs_dataset, offsite_pbs_path, offsite_snapshot)
+    finally:
+        _PBS_LXC_START_LOCK.release()
+
+
+def _start_pbs_lxc_restore_locked(vzdump_file, pve_node, target_vmid, os_storage,
+                                  data_zfs_dataset, offsite_pbs_path, offsite_snapshot=""):
     global _PBS_LXC_THREAD
     if _PBS_LXC_THREAD and _PBS_LXC_THREAD.is_alive():
         return False, "Restore läuft bereits"
     if not vzdump_file or not target_vmid or not os_storage or not data_zfs_dataset:
         return False, "Pflichtfelder fehlen"
+    # Nie ueber einen vorhandenen Gast wiederherstellen (Befund 2026-12-21: vorbelegt
+    # war VMID 901 = laufender PBS, dazu pct restore --force -> ein Klick haette ihn
+    # ueberschrieben). Ist die Pruefung nicht moeglich, wird abgebrochen.
+    try:
+        vmid_int = int(str(target_vmid).strip())
+    except ValueError:
+        return False, f"VMID ungültig: {target_vmid}"
+    if vmid_int < 100:
+        return False, f"VMID ungültig: {vmid_int}"
+    used = _vmid_in_use(vmid_int)
+    if used is None:
+        return False, "VMID-Prüfung nicht möglich (NAS nicht erreichbar) – nichts gestartet"
+    if used:
+        return False, (f"VMID {vmid_int} ist im Cluster bereits vergeben – eine Wiederherstellung "
+                       "würde diesen Gast überschreiben. Bitte eine freie VMID wählen.")
+    target_vmid = vmid_int
     # Log rotieren
     try:
         if os.path.exists(PBS_LXC_LOG_FILE):
@@ -1645,7 +1703,7 @@ def _do_bppc_restore(docker_host, container_name, data_path, config_path,
 
         # Snapshot-Präfix für Pfade
         if offsite_snapshot:
-            snap_prefix = f"{offsite_base}/.snapshots/{offsite_snapshot}"
+            snap_prefix = f"{offsite_base}/.zfs/snapshot/{offsite_snapshot}"
         else:
             snap_prefix = offsite_base
 
@@ -1766,8 +1824,12 @@ def start_bppc_restore(docker_host, container_name, data_path, config_path,
     global _BPPC_THREAD
     if _BPPC_THREAD and _BPPC_THREAD.is_alive():
         return False, "Restore läuft bereits"
-    if not container_name or not data_path:
-        return False, "Pflichtfelder fehlen (container_name, data_path)"
+    # Gesperrt (Befund 2026-12-21): stoppte einen falsch benannten Container und
+    # ueberschrieb dann per rsync --delete den Pool des weiterlaufenden BackupPC,
+    # Pfade fest verdrahtet, 6-h-Timeout bei einem Transfer von Tagen. Ersatz:
+    # "Offsite zurückholen" (Rückhol-Mechanismus, folgt).
+    return False, ("Gesperrt: Diese Rückholung war fehlerhaft (falscher Container, Pool wurde "
+                   "bei laufendem BackupPC überschrieben). Ersatz folgt als „Offsite zurückholen“.")
     try:
         if os.path.exists(BPPC_LOG_FILE):
             os.rename(BPPC_LOG_FILE, BPPC_LOG_FILE + ".bak")
@@ -2456,6 +2518,7 @@ async function startPbsLxcRestore() {
   const dataset = document.getElementById('pbs-lxc-zfs-dataset').value.trim();
   const pbsPath = document.getElementById('pbs-lxc-hetzner-pbs').value.trim();
   if (!node || !vmid || !storage || !dataset) { showMsg('Bitte alle Felder ausf\u00fcllen'); return; }
+  if (!confirm('PBS-Container als VMID ' + vmid + ' auf ' + node + ' wiederherstellen?\\n\\nDie VMID darf im Cluster nicht vergeben sein (wird gepr\u00fcft).')) return;
   // Letzte Werte merken
   _pbsLxcLastValues = { node, vmid, storage, dataset, pbsPath };
   try {
