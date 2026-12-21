@@ -499,7 +499,7 @@ if [[ "$(id -u)" == 0 ]]; then
   P8="$(plan "$ID2" "" | jq '.items |= [.[1] | .owner = "1000:1000" | .service = ""]')"
   rc=$(rc_of "$ID2" box-orig "$P8")
   check "Eigentuemer gesetzt rc=0" [ "$rc" = 0 ] || showlog
-  check "zurueckgeholte Dateien gehoeren 1000:1000" bash -c '[ "$(find "$T/mnt/ZPool/Docker/backuppc/config" -printf "%u:%g\n" | sort -u)" = "1000:1000" ]'
+  check "zurueckgeholte Dateien gehoeren 1000:1000" bash -c '[ "$(find "$T/mnt/ZPool/Docker/backuppc/config" -printf "%U:%G\n" | sort -u)" = "1000:1000" ]'
   check "Setuid/Setgid bleiben erhalten (Codex-Befund #23)" bash -c '[ "$(stat -c %a "$T/mnt/ZPool/Docker/backuppc/config/suid")" = 6755 ]'
   reset_world
   chown -R 4242:4242 "$BOX"
