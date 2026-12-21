@@ -1,3 +1,10 @@
+## 2.2.3
+
+- **Snapshot-Modus:** Mount-Pfad `/home/.zfs/snapshot/<name>` statt
+  `/home/.snapshots/<name>` (gibt es auf der Storage Box nicht). Die Recovery aus
+  einem aelteren Stand funktionierte deshalb nicht, nur der Live-Stand.
+  Test: `tests/restore_safety_test.py`.
+
 ## 2.2.2
 
 - **Start brach sporadisch mit Exit-Code 141 ab (SIGPIPE).** `run.sh` laeuft

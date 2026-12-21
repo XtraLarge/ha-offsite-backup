@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.18.1 - 2026-12-21
+
+### Sicherheit
+- **PBS-Container-Restore stellt nie ueber eine vergebene VMID wieder her.** Vorbelegt
+  war VMID 901 (der laufende PBS), dazu `pct restore --force` ohne Rueckfrage: ein
+  Klick haette den produktiven PBS ueberschrieben. Jetzt: Pruefung im ganzen Cluster
+  ueber die Cluster-API (`pvesh get /cluster/resources --type vm`), kein `--force`,
+  Rueckfrage im Dashboard. Ist die Pruefung nicht moeglich (NAS nicht erreichbar,
+  Cluster-Dateisystem nicht verfuegbar, unlesbare Antwort), startet nichts.
+- **Alter BackupPC-Restore gesperrt.** Er stoppte einen falsch benannten Container und
+  ueberschrieb dann den Pool des weiterlaufenden BackupPC (`rsync --delete`). Ersatz
+  folgt als "Offsite zurueckholen".
+
+### Behoben
+- **Snapshot-Pfad der Storage Box:** `/home/.zfs/snapshot/<name>` statt
+  `/home/.snapshots/<name>` (gibt es nicht). Rueckholung aus aelteren Staenden
+  funktionierte deshalb nie, nur der Live-Stand.
+
+Test: `tests/restore_safety_test.py`.
+
 ## 1.18.0 - 2026-12-21
 
 ### Neu
