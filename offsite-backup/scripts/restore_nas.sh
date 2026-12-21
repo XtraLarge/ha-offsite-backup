@@ -641,7 +641,11 @@ target_on() {   # Ziel Dataset
 check_mounts() {
   local i d want
   for ((i = 0; i < N; i++)); do
-    [[ "${KINDS[$i]}" == "-" ]] && continue
+    # Umschalten liest aus der Nebenablage: sie muss eingehaengt sein, sonst
+    # wuerde ein leerer Einhaengepunkt als Quelle das Ziel leeren.
+    if [[ "$ACTION" == side-orig ]]; then
+      target_on "${I_SIDE[$i]}" "${I_SIDEDS[$i]}" || return 1
+    fi
     d="${I_SNAPDS[$i]}"
     [[ -n "$d" ]] || continue          # Neuanlage: Pruefung nach dem Anlegen
     ds_exists "$d" || { say "FEHLER: Dataset $d fehlt"; return 1; }
@@ -670,6 +674,7 @@ side_root_ok() {   # Nebenablage-Dataset anlegen und Lage pruefen
   fi
   m="$(ds_mnt "$ds")"
   valid_abs "$m" || { say "FEHLER: Nebenablage $ds hat keinen gueltigen Einhaengepunkt ($m)"; return 1; }
+  target_on "$m" "$ds" || return 1
   SIDE_MNT["$ds"]="$m"
 }
 

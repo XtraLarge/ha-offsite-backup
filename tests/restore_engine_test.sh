@@ -414,6 +414,14 @@ rc=$(rc_of "$ID2" box-orig "$(plan "$ID2" "")")
 check "nicht eingehaengtes Ziel-Dataset -> rc=2" [ "$rc" = 2 ] || showlog
 check "nichts geschrieben, keine Sperre, keine Snapshots" bash -c 'same() { diff -r --exclude=.zfs --exclude=OffsiteRestore "$1" "$2" >/dev/null; }; same "$T/before" "$T/mnt/ZPool" && [ ! -f "$T/state/backup-blocked" ] && ! grep -q "^snapshot" "$T/events"'
 
+# 21) Umschalten bei nicht eingehaengter Nebenablage -> nichts aendern
+reset_world
+rc=$(rc_of "$ID1" box-side "$(plan "$ID1" Snap1)")
+echo "ZPool/OffsiteRestore/$ID1" > "$T/unmounted"
+rc=$(rc_of "$ID1" side-orig)
+check "Nebenablage nicht eingehaengt -> Umschalten rc=2" [ "$rc" = 2 ] || showlog
+check "Originalort unveraendert, keine Sperre" bash -c 'diff -r --exclude=.zfs --exclude=OffsiteRestore "$T/before" "$T/mnt/ZPool" >/dev/null && [ ! -f "$T/state/backup-blocked" ]'
+
 echo
 if (( FAILS > 0 )); then echo "$FAILS Fehler"; exit 1; fi
 echo "Alle Pruefungen bestanden"
