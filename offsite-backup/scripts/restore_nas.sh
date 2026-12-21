@@ -333,7 +333,9 @@ run_rsync() {   # label src dst [zusaetzliche Optionen ...]
   done
 }
 
-key_of() { printf '%s' "$1" | tr '/' '_'; }
+# Kollisionsfreier Schluessel je Eintrag (a/b und a_b duerfen nicht zusammenfallen,
+# Codex-Befund zu #22).
+key_of() { printf '%s' "$1" | sha256sum | cut -c1-32; }
 
 # Fortsetzungsstand: bei Live-Quelle ohne Backup-Sperre (box-side vom aktuellen
 # Stand) kann sich die Quelle zwischen zwei Laeufen aendern, dann kein Ueberspringen.

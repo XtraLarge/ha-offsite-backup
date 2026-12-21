@@ -1431,9 +1431,14 @@ def _dump_dir_spec():
     dest, s = best
     rest = rel[len(dest):].strip("/")
     path = (s.get("path") or "").strip().rstrip("/")
-    if path:
+    dataset = (s.get("dataset") or "").strip().strip("/")
+    if path.startswith("/"):
         return (path + ("/" + rest if rest else "")), "", ""
-    return "", (s.get("dataset") or "").strip().strip("/"), rest
+    if path and dataset:
+        # Pfad relativ zum Dataset (wie beim Backup): gegen dessen Einhaengepunkt
+        # aufloesen (Codex-Befund zu #22)
+        return "", dataset, path.strip("/") + ("/" + rest if rest else "")
+    return "", dataset, rest
 
 
 def list_vzdump_snapshots():
