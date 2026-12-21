@@ -1556,15 +1556,28 @@ echo "start_done:$?"
         _pbs_lxc_status_write("error", "", "", str(e))
 
 def _vmid_in_use(vmid):
-    """True/False: ist die VMID irgendwo im Cluster vergeben? None: nicht pruefbar."""
+    """True/False: ist die VMID irgendwo im Cluster vergeben? None: nicht pruefbar.
+
+    Quelle ist die Cluster-API (pvesh /cluster/resources), nicht das Dateisystem:
+    ist /etc/pve nicht lesbar oder pmxcfs gestoppt, scheitert pvesh mit rc != 0
+    und die Pruefung gilt als nicht moeglich (fail-closed, Codex-Befund zu #21).
+    Eine leere Liste ist gueltig (frisch installierter Cluster nach Totalverlust).
+    """
     vmid = int(vmid)
     r = _nas_ssh_long(
-        f"ls /etc/pve/nodes/*/lxc/{vmid}.conf /etc/pve/nodes/*/qemu-server/{vmid}.conf 2>/dev/null; "
-        "echo vmid_check_done", timeout=30)
-    out = (r.stdout or "") if r else ""
-    if "vmid_check_done" not in out:
+        'out=$(pvesh get /cluster/resources --type vm --output-format json 2>/dev/null); '
+        'rc=$?; printf "%s\\n" "$out"; echo "vmid_check_rc=$rc"', timeout=60)
+    lines = ((r.stdout or "") if r else "").rstrip("\n").split("\n")
+    if lines[-1] != "vmid_check_rc=0":
         return None
-    return f"/{vmid}.conf" in out
+    try:
+        guests = json.loads("\n".join(lines[:-1]))
+        if not isinstance(guests, list):
+            return None
+        ids = {int(g["vmid"]) for g in guests}
+    except (ValueError, TypeError, KeyError):
+        return None
+    return vmid in ids
 
 
 def start_pbs_lxc_restore(vzdump_file, pve_node, target_vmid, os_storage,
