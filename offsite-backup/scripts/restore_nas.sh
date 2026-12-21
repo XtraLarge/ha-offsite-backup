@@ -765,10 +765,17 @@ do_to_orig() {   # box-orig | side-orig | undo
       [[ -n "$d" && -z "${seen[$d]:-}" ]] || continue
       seen["$d"]=1
       if ! ds_exists "$d"; then die $EX_PRE "Dataset $d fehlt"; fi
+      # Angelegte Sicherungs-Snapshots werden vermerkt. Fehlt ein vermerkter
+      # spaeter, wird er NICHT neu angelegt: der Bestand ist dann womoeglich schon
+      # veraendert und taugte nicht mehr als Rueckweg (Codex-Befund zu #22).
       if snap_exists "$d@${SNAP_PREFIX}$ID"; then
         say "Sicherungs-Snapshot vorhanden: $d@${SNAP_PREFIX}$ID (bleibt unveraendert)"
+        grep -qxF -- "$d" "$SDIR/snapshots" 2>/dev/null || printf '%s\n' "$d" >> "$SDIR/snapshots"
+      elif grep -qxF -- "$d" "$SDIR/snapshots" 2>/dev/null; then
+        die $EX_PRE "Sicherungs-Snapshot $d@${SNAP_PREFIX}$ID fehlt – ein neuer zeigte womoeglich schon veraenderte Daten; Rueckholung nicht fortgesetzt"
       else
-        "$ZFS" snapshot "$d@${SNAP_PREFIX}$ID" || { die $EX_PRE "Snapshot $d@${SNAP_PREFIX}$ID"; }
+        "$ZFS" snapshot "$d@${SNAP_PREFIX}$ID" || die $EX_PRE "Snapshot $d@${SNAP_PREFIX}$ID"
+        printf '%s\n' "$d" >> "$SDIR/snapshots"
         say "Sicherungs-Snapshot: $d@${SNAP_PREFIX}$ID"
       fi
     done

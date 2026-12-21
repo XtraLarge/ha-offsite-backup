@@ -469,6 +469,14 @@ rc=$(rc_of "$ID2" undo)
 check "Snapshot fehlt -> Zurueckrollen rc=2" [ "$rc" = 2 ] || showlog
 check "Sperre bleibt" blocked
 
+# 27) Codex-Befund #22: vermerkter Sicherungs-Snapshot fehlt -> Fortsetzen verweigert
+reset_world
+rc=$(export FAIL_MATCH="/ZPool/BackupPC/cpool/01/"; rc_of "$ID2" box-orig "$(plan "$ID2" "")")
+"$FAKE/zfs" destroy "ZPool/BackupPC@pre_restore_$ID2"
+rc=$(rc_of "$ID2" box-orig)
+check "Snapshot weg -> Fortsetzen rc=2" [ "$rc" = 2 ] || showlog
+check "kein Ersatz-Snapshot, Sperre bleibt" bash -c '! "$T/fake/zfs" list -H -t snapshot -o name "ZPool/BackupPC@pre_restore_'"$ID2"'" >/dev/null && [ -f "$T/state/backup-blocked" ]'
+
 echo
 if (( FAILS > 0 )); then echo "$FAILS Fehler"; exit 1; fi
 echo "Alle Pruefungen bestanden"
