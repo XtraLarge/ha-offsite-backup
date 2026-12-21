@@ -1580,8 +1580,25 @@ def _vmid_in_use(vmid):
     return vmid in ids
 
 
+# Ein Start zur Zeit: die VMID-Pruefung dauert (SSH), und der HTTP-Server ist
+# mehrfaedig. Ohne Sperre kaemen zwei gleichzeitige Anfragen beide durch die
+# Lauf-Pruefung (Codex-Befund zu #21).
+_PBS_LXC_START_LOCK = threading.Lock()
+
+
 def start_pbs_lxc_restore(vzdump_file, pve_node, target_vmid, os_storage,
                            data_zfs_dataset, offsite_pbs_path, offsite_snapshot=""):
+    if not _PBS_LXC_START_LOCK.acquire(blocking=False):
+        return False, "Ein Start läuft bereits"
+    try:
+        return _start_pbs_lxc_restore_locked(vzdump_file, pve_node, target_vmid, os_storage,
+                                             data_zfs_dataset, offsite_pbs_path, offsite_snapshot)
+    finally:
+        _PBS_LXC_START_LOCK.release()
+
+
+def _start_pbs_lxc_restore_locked(vzdump_file, pve_node, target_vmid, os_storage,
+                                  data_zfs_dataset, offsite_pbs_path, offsite_snapshot=""):
     global _PBS_LXC_THREAD
     if _PBS_LXC_THREAD and _PBS_LXC_THREAD.is_alive():
         return False, "Restore läuft bereits"

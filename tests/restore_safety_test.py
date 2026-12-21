@@ -104,6 +104,33 @@ api._nas_ssh_long = fake_ssh(resp([]))
 ok, msg = api.start_pbs_lxc_restore(*args, "9901", *rest)
 check(ok is True and len(started) == 2, "leerer Cluster -> VMID frei, gestartet")
 
+# 1f) Codex-Befund #21: zwei gleichzeitige Starts -> nur einer kommt durch.
+#     Die erste Anfrage haengt in der VMID-Pruefung, die zweite kommt in der Zeit an.
+import threading as _th  # noqa: E402
+gate = _th.Event()
+release = _th.Event()
+results = []
+
+
+def slow_ssh(cmd, timeout=0):
+    gate.set()
+    release.wait(5)
+    return types.SimpleNamespace(stdout=resp([]), stderr="", returncode=0)
+
+
+api._nas_ssh_long = slow_ssh
+started.clear()
+t1 = _th.Thread(target=lambda: results.append(api.start_pbs_lxc_restore(*args, "9901", *rest)))
+t1.start()
+gate.wait(5)
+results.append(api.start_pbs_lxc_restore(*args, "9902", *rest))
+release.set()
+t1.join(5)
+oks = [r for r in results if r[0] is True]
+check(len(results) == 2 and len(oks) == 1 and len(started) == 1,
+      f"gleichzeitige Starts -> genau einer gestartet ({[r[1][:30] for r in results]})")
+check(any(r[0] is False and "bereits" in r[1] for r in results), "zweiter Start abgewiesen")
+
 src = open(os.path.join(HERE, "..", "offsite-backup", "api.py"), encoding="utf-8").read()
 # 2) kein --force
 check("--force 1" not in src, "kein pct restore --force mehr")
