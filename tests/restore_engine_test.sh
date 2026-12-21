@@ -422,6 +422,18 @@ rc=$(rc_of "$ID1" side-orig)
 check "Nebenablage nicht eingehaengt -> Umschalten rc=2" [ "$rc" = 2 ] || showlog
 check "Originalort unveraendert, keine Sperre" bash -c 'diff -r --exclude=.zfs --exclude=OffsiteRestore "$T/before" "$T/mnt/ZPool" >/dev/null && [ ! -f "$T/state/backup-blocked" ]'
 
+# 22) Codex-Befund #22: Ziele a/b und a_b – eigene Fortschrittsmarken
+reset_world
+mkdir -p "$BOX/.zfs/snapshot/Snap1/K/a/b" "$BOX/.zfs/snapshot/Snap1/K/a_b"
+echo eins > "$BOX/.zfs/snapshot/Snap1/K/a/b/f"; echo zwei > "$BOX/.zfs/snapshot/Snap1/K/a_b/f"
+P5="$(jq -n --arg m "$T/mnt/ZPool" --arg id "$ID1" '{id:$id, snapshot:"Snap1", items:[
+  {dest:"K/a/b", parallel:false, service:"", target:($m+"/Docker/k1"), side:($m+"/OffsiteRestore/"+$id+"/K/a/b"),
+   side_dataset:("ZPool/OffsiteRestore/"+$id), snap_dataset:"ZPool/Docker", snap_rel:"k1", create_dataset:"", est_bytes:0},
+  {dest:"K/a_b", parallel:false, service:"", target:($m+"/Docker/k2"), side:($m+"/OffsiteRestore/"+$id+"/K/a_b"),
+   side_dataset:("ZPool/OffsiteRestore/"+$id), snap_dataset:"ZPool/Docker", snap_rel:"k2", create_dataset:"", est_bytes:0}]}')"
+rc=$(rc_of "$ID1" box-side "$P5")
+check "a/b und a_b: beide zurueckgeholt" bash -c '[ '"$rc"' = 0 ] && grep -qx eins "$T/mnt/ZPool/OffsiteRestore/'"$ID1"'/K/a/b/f" && grep -qx zwei "$T/mnt/ZPool/OffsiteRestore/'"$ID1"'/K/a_b/f"'
+
 echo
 if (( FAILS > 0 )); then echo "$FAILS Fehler"; exit 1; fi
 echo "Alle Pruefungen bestanden"

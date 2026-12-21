@@ -152,6 +152,15 @@ check(len(results) == 2 and len(oks) == 1 and len(started) == 1,
       f"gleichzeitige Starts -> genau einer gestartet ({[r[1][:30] for r in results]})")
 check(any(r[0] is False and "bereits" in r[1] for r in results), "zweiter Start abgewiesen")
 
+# 1g) vzdump-Ablage: absoluter, Dataset- und Dataset-relativer Quellpfad (Codex-Befund #22)
+for srcdef, want in (
+        ({"dest": "ZPool/VMGuest", "dataset": "ZPool/VMGuest", "path": ""}, ("", "ZPool/VMGuest", "VMBackup/dump")),
+        ({"dest": "ZPool/VMGuest", "dataset": "", "path": "/ZPool/VMGuest"}, ("/ZPool/VMGuest/VMBackup/dump", "", "")),
+        ({"dest": "ZPool/VMGuest", "dataset": "ZPool", "path": "VMGuest"}, ("", "ZPool", "VMGuest/VMBackup/dump"))):
+    api.read_options = lambda s=srcdef: {"pbs_lxc_hetzner_dump_path": "ZPool/VMGuest/VMBackup/dump", "backup_sources": [s]}
+    got = api._dump_dir_spec()
+    check(got == want, f"vzdump-Ablage {srcdef['dataset'] or '-'}+{srcdef['path'] or '-'} -> {got}")
+
 src = open(os.path.join(HERE, "..", "offsite-backup", "api.py"), encoding="utf-8").read()
 # 2) kein --force, kein Schluessel auf der Platte des ZFS-Hosts
 check("--force 1" not in src, "kein pct restore --force mehr")
