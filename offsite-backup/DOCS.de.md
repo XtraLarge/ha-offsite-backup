@@ -172,6 +172,12 @@ Sicherheitsregeln:
 - Ein Ort, den es vor der Rückholung nicht gab, bleibt beim Zurückrollen stehen
   (wird gemeldet).
 
+Eigentümer: Die Storage Box speichert keine fremden Eigentümer, alles kommt mit
+der uid/gid des Box-Benutzers zurück. Die Rückholung übergibt diese Dateien danach
+dem Eigentümer der Quelle: `owner: "uid:gid"` je Eintrag in `backup_sources`
+(empfohlen, gilt auch nach Totalverlust), sonst dem heutigen Eigentümer des Ziels.
+Bei gemischten Eigentümern in einer Quelle gilt danach einer für alle.
+
 Dienste werden so zugeordnet: Quellen mit `recovery: topdir/import` gehören zu
 BackupPC (`backuppc_container_name`, bei Docker in einem LXC zusätzlich
 `backuppc_lxc_vmid`); Quellen, die der PBS-Container (`pbs_lxc_vmid`) einbindet,

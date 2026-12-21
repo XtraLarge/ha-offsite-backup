@@ -159,6 +159,12 @@ was not running stays off; if a service state cannot be determined, nothing star
 Smoke tests: BackupPC answers `BackupPC_serverMesg status info`; PBS knows the
 datastore, sees backups and the smallest backup passes a verify.
 
+Ownership: the storage box does not keep foreign owners; everything comes back
+with the box user's uid/gid. The restore hands these files to the source's owner:
+`owner: "uid:gid"` per `backup_sources` entry (recommended, also after a total
+loss), otherwise the target's current owner. Mixed owners within one source end
+up as one owner.
+
 Service mapping: sources with `recovery: topdir/import` belong to BackupPC
 (`backuppc_container_name`, plus `backuppc_lxc_vmid` when Docker runs inside an LXC);
 sources bind-mounted by the PBS container (`pbs_lxc_vmid`) belong to PBS (`pbs_datastore`).

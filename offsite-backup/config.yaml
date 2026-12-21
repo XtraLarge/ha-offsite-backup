@@ -1,5 +1,5 @@
 name: Offsite Backup
-version: "1.19.0"
+version: "1.19.1"
 slug: offsite_backup
 description: Offsite Backup via rsync + ZFS Snapshot auf externen Storage-Host mit BackupPC-Recovery direkt auf Home Assistant.
 url: https://github.com/XtraLarge/ha-offsite-backup
@@ -149,6 +149,7 @@ schema:
       recovery: str?
       container_mount: str?
       recovery_clean: bool?
+      owner: str?
 
 docker_api: true
 hassio_api: true

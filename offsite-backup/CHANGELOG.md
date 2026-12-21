@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.19.1 - 2026-12-21
+
+### Behoben
+- **Eigentümer nach der Rückholung.** Die Storage Box speichert keine fremden
+  Eigentümer: alles kam mit der uid/gid des Box-Benutzers zurück (Live-Test
+  2026-12-21, z. B. BackupPC-Konfiguration 527284:527284 statt 1000:1000). Nach
+  jeder Übertragung von der Box bekommen genau diese Dateien den Eigentümer der
+  Quelle (`chown --from`): Vorgabe `owner: "uid:gid"` in `backup_sources`, sonst
+  der heutige Eigentümer des Ziels. Ohne beides gibt es einen Hinweis in Vorschau
+  und Protokoll. Rechte und Zeitstempel bewahrt die Box.
+
 ## 1.19.0 - 2026-12-21
 
 ### Neu
