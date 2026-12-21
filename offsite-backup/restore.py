@@ -23,6 +23,7 @@ import re
 import shlex
 import threading
 import time
+import uuid
 from collections import deque
 from datetime import datetime
 
@@ -511,7 +512,8 @@ def _launcher(action, rid, plan, env, with_key):
         "base64 -d > \"$R/restore_nas.sh\" <<'B_ENGINE'\n" + b(_read(os.path.join(SCRIPTS_DIR, "restore_nas.sh"))) + "\nB_ENGINE",
         "base64 -d > \"$R/nas_bootstrap.sh\" <<'B_BOOT'\n" + b(_read(os.path.join(SCRIPTS_DIR, "nas_bootstrap.sh"))) + "\nB_BOOT",
         "base64 -d > \"$R/meta.json\" <<'B_META'\n"
-        + b(json.dumps({"id": rid, "action": action, "started": int(time.time())}).encode()) + "\nB_META",
+        + b(json.dumps({"id": rid, "action": action, "started": int(time.time()),
+                        "run_id": uuid.uuid4().hex}).encode()) + "\nB_META",
     ]
     if with_key:
         parts.append("base64 -d > \"$R/offsite_key\" <<'B_KEY'\n" + b(_read(_hooks["offsite_key"])) + "\nB_KEY")
@@ -591,7 +593,7 @@ def _start_locked(action, rid, dests, snapshot):
         return False, "Ein Offsite-Backup läuft – Rückholung erst danach"
     run = pr.get("run") or {}
     if run.get("rundir"):
-        finalize(pr)          # Rest des letzten Laufs archivieren
+        _finalize_locked(pr)  # Rest des letzten Laufs archivieren (Sperre gehalten)
     with_key = action in REMOTE_ACTIONS
     if with_key and not os.path.exists(_hooks["offsite_key"]):
         return False, "Offsite-Key fehlt (/data/secrets)"
@@ -699,7 +701,19 @@ def _archive(meta, text, rc):
 
 
 def finalize(pr=None):
-    """Beendeten (oder abgestuerzten) Lauf archivieren und RUNDIR raeumen."""
+    """Beendeten (oder abgestuerzten) Lauf archivieren und RUNDIR raeumen.
+
+    Nur unter der Start-Sperre: sonst koennte ein gleichzeitiger Start sein
+    frisch hochgeladenes RUNDIR geraeumt bekommen (Codex-Befund zu #22)."""
+    if not _lock.acquire(blocking=False):
+        return False
+    try:
+        return _finalize_locked(pr)
+    finally:
+        _lock.release()
+
+
+def _finalize_locked(pr=None):
     pr = pr or _probe(full_log=True)
     if not pr:
         return False
@@ -723,9 +737,15 @@ def finalize(pr=None):
         rc = "abgebrochen" if run.get("aborted") else "abgestuerzt"
     meta = run.get("meta") or {}
     name = _archive(meta, run.get("log") or "", rc)
-    _hooks["nas_ssh"](f"screen -ls 2>/dev/null | grep -q '\\.{SCREEN}' || "
-                      f"pgrep -f {shlex.quote(RUNDIR + '/restore_nas.sh')} >/dev/null || rm -rf {shlex.quote(RUNDIR)}",
-                      timeout=30)
+    # Nur das RUNDIR dieses Laufs raeumen: run_id in meta.json muss noch passen.
+    rid_now = str(meta.get("run_id") or "")
+    _hooks["nas_ssh"](
+        f"R={shlex.quote(RUNDIR)}; "
+        f"screen -ls 2>/dev/null | grep -q '\\.{SCREEN}' && exit 0; "
+        f'pgrep -f "$R/restore_nas.sh" >/dev/null && exit 0; '
+        f'cur=$(python3 -c \'import json,sys; print(json.load(open(sys.argv[1])).get("run_id",""))\' "$R/meta.json" 2>/dev/null); '
+        f'[ "$cur" = {shlex.quote(rid_now)} ] && rm -rf "$R"; true',
+        timeout=30)
     last = next((x.get("last") for x in pr.get("restores", []) if x["id"] == meta.get("id")), None) or {}
     _log("%s (ID %s) beendet: rc=%s %s – Protokoll %s", ACTION_LABEL.get(meta.get("action"), "Lauf"),
          meta.get("id"), rc, last.get("msg", ""), name)
