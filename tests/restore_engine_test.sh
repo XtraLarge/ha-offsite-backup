@@ -87,7 +87,7 @@ mkdir -p "$FAKE/bin"
 cat > "$FAKE/bin/rsync" <<'EOF'
 #!/usr/bin/env bash
 if [[ " $* " != *" --server "* && " $* " != *" --list-only "* ]]; then
-  echo "xfer bpc=$(cat "$T/bpc.state" 2>/dev/null) pbs=$(cat "$T/pbs.state" 2>/dev/null)" >> "$T/events"
+  echo "xfer bpc=$(cat "$T/bpc.state" 2>/dev/null) pbs=$(cat "$T/pbs.state" 2>/dev/null) pbsapi=$(cat "$T/pbs.proxmox-backup.service" 2>/dev/null || cat "$T/pbs.state" 2>/dev/null)" >> "$T/events"
 fi
 exec "$REAL_RSYNC" "$@"
 EOF
@@ -122,11 +122,13 @@ case "$1" in
     case "$1" in
       docker) shift; exec "$(dirname "$0")/docker" "$@" ;;
       systemctl)
-        case "$2" in
-          is-active) q=0; [[ "$3" == --quiet ]] && q=1
-                     if [[ "$(cat "$T/pbs.state")" == running ]]; then ((q)) || echo active; exit 0; else ((q)) || echo inactive; exit 3; fi ;;
-          stop) echo stopped > "$T/pbs.state"; echo "pbs-stop" >> "$T/events" ;;
-          start) echo running > "$T/pbs.state"; echo "pbs-start" >> "$T/events" ;;
+        # Zustand je Dienst in $T/pbs.<unit>, sonst $T/pbs.state
+        act="$2"; shift 2; q=0; [[ "${1:-}" == --quiet ]] && { q=1; shift; }
+        case "$act" in
+          is-active) st="$(cat "$T/pbs.$1" 2>/dev/null || cat "$T/pbs.state")"
+                     if [[ "$st" == running ]]; then ((q)) || echo active; exit 0; else ((q)) || echo inactive; exit 3; fi ;;
+          stop) for u in "$@"; do echo stopped > "$T/pbs.$u"; done; echo stopped > "$T/pbs.state"; echo "pbs-stop" >> "$T/events" ;;
+          start) for u in "$@"; do echo running > "$T/pbs.$u"; done; echo running > "$T/pbs.state"; echo "pbs-start" >> "$T/events" ;;
         esac ;;
       proxmox-backup-manager) echo '[{"name":"NAS","path":"/PBS/NAS"}]' ;;
       proxmox-backup-debug)
@@ -146,7 +148,7 @@ chmod +x "$FAKE"/* "$FAKE"/bin/*
 # --- Umgebung -------------------------------------------------------------
 BOX="$T/box"
 reset_world() {
-  rm -rf "${T:?}/mnt" "${T:?}/state" "${T:?}/run" "$BOX" "${T:?}/events" "${T:?}/procs" "${T:?}/before"; mkdir -p "$T/mnt/ZPool" "$T/state" "$T/run"
+  rm -rf "${T:?}/mnt" "${T:?}/state" "${T:?}/run" "$BOX" "${T:?}/events" "${T:?}/procs" "${T:?}/before" "${T:?}"/pbs.*; mkdir -p "$T/mnt/ZPool" "$T/state" "$T/run"
   printf 'ZPool\t%s\n' "$T/mnt/ZPool" > "$FZ_DB"
   "$FAKE/zfs" create ZPool/BackupPC; "$FAKE/zfs" create ZPool/Docker
   echo running > "$T/bpc.state"; echo running > "$T/pbs.state"; echo running > "$T/ct/901"
@@ -361,6 +363,27 @@ else
   bad "Rueckholung fuer den Abbruch-Test nicht gefunden"; showlog
 fi
 pkill -f "[s]leep 31[.]5" 2>/dev/null; wait
+
+# 17) Codex-Befund #22: Proxy aus, Backend an -> PBS gilt als laufend, wird gestoppt
+reset_world
+echo stopped > "$T/pbs.proxmox-backup-proxy.service"; echo running > "$T/pbs.proxmox-backup.service"
+rc=$(rc_of "$ID2" box-orig "$(plan "$ID2" "")")
+check "halb laufender PBS: rc=0" [ "$rc" = 0 ] || showlog 30
+check "PBS-Backend vor der Uebertragung gestoppt" bash -c 'grep -q pbs-stop "$T/events" && ! grep "^xfer" "$T/events" | grep -q "pbsapi=running"'
+check "PBS danach gestartet und geprueft" bash -c 'grep -q pbs-start "$T/events" && grep -q "backup-id 108" "$T/events"'
+
+# 18) Codex-Befund #22: Umschalten scheitert an der Dienst-Pruefung, Zurueckrollen,
+#     erneutes Umschalten muss wieder uebertragen (keine alten Fortschrittsmarken)
+reset_world
+rc=$(rc_of "$ID1" box-side "$(plan "$ID1" Snap1)")
+rc=$(export PBS_VERIFY_FAIL=1; rc_of "$ID1" side-orig)
+check "Umschalten mit fehlgeschlagener Pruefung -> rc=4" [ "$rc" = 4 ] || showlog
+rc=$(rc_of "$ID1" undo)
+check "Zurueckrollen danach rc=0" [ "$rc" = 0 ] || showlog
+check "alter Stand wieder da" bash -c 'grep -qx changed "$T/mnt/ZPool/BackupPC/cpool/00/aa/f0"'
+rc=$(rc_of "$ID1" side-orig)
+check "erneutes Umschalten rc=0" [ "$rc" = 0 ] || showlog 30
+check "erneutes Umschalten hat wirklich uebertragen" same "$BOX/.zfs/snapshot/Snap1/ZPool/BackupPC" "$T/mnt/ZPool/BackupPC"
 
 echo
 if (( FAILS > 0 )); then echo "$FAILS Fehler"; exit 1; fi
