@@ -449,6 +449,18 @@ rc=$(rc_of "$ID2" box-orig "$P7")
 check "Zielpfad mit Verknuepfung -> rc=2" [ "$rc" = 2 ] || showlog
 check "nichts geschrieben, keine Sperre" bash -c '[ -z "$(ls -A "$T/mnt/ZPool/Docker/echt")" ] && [ ! -f "$T/state/backup-blocked" ]'
 
+# 25) Codex-Befund #22: Art von Quelle und Ziel passt nicht -> nichts schreiben
+reset_world
+mkdir -p "$T/mnt/ZPool/Docker/backuppc/ssh_config"; echo alt > "$T/mnt/ZPool/Docker/backuppc/ssh_config/x"
+rc=$(rc_of "$ID2" box-orig "$(plan "$ID2" "" | jq '.items |= [.[2]]')")
+check "Datei-Quelle, Ziel ist Verzeichnis -> rc=2" [ "$rc" = 2 ] || showlog
+check "Verzeichnis unveraendert, keine Sperre" bash -c '[ "$(ls -A "$T/mnt/ZPool/Docker/backuppc/ssh_config")" = x ] && [ ! -f "$T/state/backup-blocked" ]'
+rm -rf "${T:?}/state/$ID2"
+rm -rf "$T/mnt/ZPool/Docker/backuppc/config"; echo datei > "$T/mnt/ZPool/Docker/backuppc/config"
+rc=$(rc_of "$ID2" box-orig "$(plan "$ID2" "" | jq '.items |= [.[1]]')")
+check "Verzeichnis-Quelle, Ziel ist Datei -> rc=2" [ "$rc" = 2 ] || showlog
+check "Datei unveraendert" grep -qx datei "$T/mnt/ZPool/Docker/backuppc/config"
+
 echo
 if (( FAILS > 0 )); then echo "$FAILS Fehler"; exit 1; fi
 echo "Alle Pruefungen bestanden"
