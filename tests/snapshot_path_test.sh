@@ -90,6 +90,7 @@ if guard ZPool /ZPool/PBS/NAS; then ok "guard" "Unterordner ohne Unter-Datasets 
 if guard ZPool /ZPool/PBS/NAS/; then ok "guard" "Unterordner mit Schraegstrich -> ok"; else bad "guard" "PBS/NAS/ faelschlich abgewiesen"; fi
 if ! guard ZPool /ZPool/Image; then ok "guard" "Unter-Dataset genau am Ordner -> Abbruch"; else bad "guard" "Ordner = Unter-Dataset zugelassen"; fi
 if guard ZPool /ZPool/Imagefoo; then ok "guard" "Praefix-Falle /ZPool/Imagefoo -> ok"; else bad "guard" "/ZPool/Imagefoo faelschlich abgewiesen"; fi
+if ! guard ZPool /ZPool/BackupPC/pc; then ok "guard" "Ordner IM Unter-Dataset (/ZPool/BackupPC/pc) -> Abbruch"; else bad "guard" "Ordner im Unter-Dataset zugelassen (wuerde veralteten Unterbau kopieren)"; fi
 printf 'ZPool/BackupPC\t/ZPool/BackupPC\n' > "$WORK/list"
 if guard ZPool/BackupPC /ZPool/BackupPC; then ok "guard" "Dataset ohne Unter-Datasets (bisheriger Fall) -> ok"; else bad "guard" "bisherige BackupPC-Quelle abgewiesen"; fi
 printf 'ZPool\t/ZPool\nZPool/old\tlegacy\nZPool/swap\tnone\n' > "$WORK/list"
@@ -124,11 +125,12 @@ if grep -q -F '"$MP/.zfs/snapshot/$SNAP/"' "$TARGET"; then
 else
   ok "quelle" "kein Aufruf ohne Unterpfad mehr"
 fi
-if grep -q -F 'C_DIR="$(resolve_strict_dir "$C_MP" "$C_SUB")"' "$TARGET" \
+if grep -q -F 'resolve_strict_dir "$C_BASE" "$C_SUB"' "$TARGET" \
+   && grep -q -F 'C_BASE="$C_MP/.zfs/snapshot/${SNAPSHOT_PREFIX}_${SNAP_TS}"' "$TARGET" \
    && grep -q -F 'snapshot_children_guard "$C_DS" "$C_DIR"' "$TARGET"; then
-  ok "quelle" "Vorabpruefung loest den Live-Pfad streng auf, Guard auf aufgeloestem Pfad"
+  ok "quelle" "Vorabpruefung: streng aufgeloest, bei Fortsetzung im aufbewahrten Snapshot, Guard auf Live-Pfad"
 else
-  bad "quelle" "Vorabpruefung ohne strenge Aufloesung"
+  bad "quelle" "Vorabpruefung ohne strenge Aufloesung bzw. ohne Snapshot bei Fortsetzung"
 fi
 
 # --- 4. resolve_strict_dir (echte Ordner und Links, ohne root) -------------------

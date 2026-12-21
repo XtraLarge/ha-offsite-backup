@@ -588,6 +588,12 @@ snapshot_children_guard() {
       echo "Unter-Dataset $name (Mountpoint $mp) liegt im kopierten Bereich $srcdir" >&2
       return 1
     fi
+    # Umgekehrt: Liegt der Ordner IN einem Unter-Dataset, zeigt der Snapshot des
+    # Eltern-Datasets nur den darunterliegenden (veralteten oder leeren) Ordner.
+    if [[ "$srcdir" == "${mp%/}"/* ]]; then
+      echo "Ordner $srcdir liegt im Unter-Dataset $name (Mountpoint $mp) - dieses Dataset direkt als Quelle nehmen" >&2
+      return 1
+    fi
   done <<<"$list"
   return 0
 }
@@ -636,10 +642,22 @@ for ((i=0; i<NUM_CHECK; i++)); do
     echo "$(date '+%F %T'): FEHLER: ungueltiger path '$C_PATH' fuer Snapshot-Quelle (dest=$C_DEST)"
     exit 1
   fi
-  if ! C_DIR="$(resolve_strict_dir "$C_MP" "$C_SUB")"; then
+  # Bei einer Fortsetzung zaehlt der aufbewahrte Snapshot, nicht der Live-Stand:
+  # Ein inzwischen umbenannter Live-Ordner darf die Fortsetzung nicht verhindern.
+  C_BASE="$C_MP"
+  if (( RESUME == 1 )) && run_root zfs list -H -o name "${C_DS}@${SNAPSHOT_PREFIX}_${SNAP_TS}" >/dev/null 2>&1; then
+    C_BASE="$C_MP/.zfs/snapshot/${SNAPSHOT_PREFIX}_${SNAP_TS}"
+  fi
+  if ! resolve_strict_dir "$C_BASE" "$C_SUB" >/dev/null; then
     echo "$(date '+%F %T'): FEHLER: path '$C_PATH' der Snapshot-Quelle ist kein Ordner ohne symbolische Links (dest=$C_DEST)"
     exit 1
   fi
+  # Unterpfad ist linkfrei geprueft -> Live-Pfad textuell fuer den Abgleich mit den Mountpoints.
+  if ! C_MPR="$(run_root realpath -e -- "$C_MP")"; then
+    echo "$(date '+%F %T'): FEHLER: Mountpoint $C_MP von $C_DS nicht erreichbar (dest=$C_DEST)"
+    exit 1
+  fi
+  C_DIR="$C_MPR${C_SUB:+/$C_SUB}"
   if ! snapshot_children_guard "$C_DS" "$C_DIR"; then
     echo "$(date '+%F %T'): FEHLER: Snapshot-Quelle $C_DS${C_SUB:+ (path $C_SUB)} enthaelt Unter-Datasets – mit path auf einen Ordner ohne Unter-Datasets begrenzen (dest=$C_DEST)"
     exit 1
