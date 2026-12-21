@@ -279,7 +279,30 @@ check(R.finalize(fresh) is False and not sent, "gerade gestarteter Lauf (ohne ex
 R.LOG_DIR = os.path.join(tmp, "logs")
 old = {"ok": True, "restores": [], "run": {"rundir": True, "exit_code": "3", "age": 50, "dir_age": 50, "log": "x\n",
                                           "meta": {"id": RID, "action": "box-orig"}}}
+old["run"]["meta"]["run_id"] = "abc123"
 check(R.finalize(old) is True and any("rm -rf" in c for c in sent), "beendeter Lauf: archiviert und geraeumt")
+cmd = next(c for c in sent if "rm -rf" in c)
+check("abc123" in cmd and '[ "$cur" = abc123 ] && rm -rf' in cmd,
+      "geraeumt wird nur das RUNDIR genau dieses Laufs (run_id)")
+# Codex-Befund #22: waehrend eines Starts (Sperre gehalten) wird nicht abgeschlossen
+sent.clear()
+R._lock.acquire()
+try:
+    check(R.finalize(old) is False and not sent, "Abschluss waehrend eines Starts -> nichts geraeumt")
+finally:
+    R._lock.release()
+# Raeum-Befehl gegen ein echtes Verzeichnis: fremde run_id bleibt stehen
+rd2 = os.path.join(tmp, "shm2")
+os.makedirs(rd2)
+with open(os.path.join(rd2, "meta.json"), "w") as f:
+    json.dump({"run_id": "neu999"}, f)
+c2 = cmd.replace(R.RUNDIR, rd2)
+subprocess.run(["bash", "-c", c2], env=dict(os.environ, PATH=fake + ":" + os.environ["PATH"]))
+check(os.path.isdir(rd2), "neuer Lauf (andere run_id) bleibt erhalten")
+with open(os.path.join(rd2, "meta.json"), "w") as f:
+    json.dump({"run_id": "abc123"}, f)
+subprocess.run(["bash", "-c", c2], env=dict(os.environ, PATH=fake + ":" + os.environ["PATH"]))
+check(not os.path.exists(rd2), "eigener Lauf (gleiche run_id) wird geraeumt")
 names = os.listdir(R.LOG_DIR)
 check(len(names) == 1 and names[0].startswith(f"{RID}-box-orig-") and names[0].endswith("-rc3.log"), f"Protokollname {names}")
 check(R.log_text("../../etc/passwd") is None, "Protokoll-Abruf nur mit gueltigem Namen")
