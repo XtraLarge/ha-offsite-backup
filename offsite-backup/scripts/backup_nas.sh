@@ -592,6 +592,32 @@ snapshot_children_guard() {
   return 0
 }
 
+# Ordner <basis>/<unterpfad> aufloesen und nur zurueckgeben, wenn kein Teil des
+# Unterpfads ein symbolischer Link ist: Ein Link (z. B. PBS -> /ZPool/data) wuerde
+# aus dem Snapshot herausfuehren und unbemerkt LIVE-Daten kopieren (Codex-Befund
+# zu #20). rc 1, wenn der Ordner fehlt oder der aufgeloeste Pfad abweicht.
+resolve_strict_dir() {
+  local base="${1%/}" sub="$2" want real breal
+  if ! breal="$(run_root realpath -e -- "$base")"; then
+    echo "$base existiert nicht" >&2
+    return 1
+  fi
+  want="$breal${sub:+/$sub}"
+  if ! real="$(run_root realpath -e -- "$base${sub:+/$sub}")"; then
+    echo "$base${sub:+/$sub} existiert nicht" >&2
+    return 1
+  fi
+  if [[ "$real" != "$want" ]]; then
+    echo "$base${sub:+/$sub} fuehrt ueber einen symbolischen Link nach $real" >&2
+    return 1
+  fi
+  if ! run_root test -d "$real"; then
+    echo "$real ist kein Ordner" >&2
+    return 1
+  fi
+  printf '%s' "$real"
+}
+
 # Alle Snapshot-Quellen pruefen, BEVOR ein Snapshot angelegt oder etwas
 # uebertragen wird: ein Konfigurationsfehler soll nichts halb kopieren.
 NUM_CHECK="$(jq 'length' <<<"$SOURCES_JSON")"
@@ -610,7 +636,11 @@ for ((i=0; i<NUM_CHECK; i++)); do
     echo "$(date '+%F %T'): FEHLER: ungueltiger path '$C_PATH' fuer Snapshot-Quelle (dest=$C_DEST)"
     exit 1
   fi
-  if ! snapshot_children_guard "$C_DS" "$C_MP${C_SUB:+/$C_SUB}"; then
+  if ! C_DIR="$(resolve_strict_dir "$C_MP" "$C_SUB")"; then
+    echo "$(date '+%F %T'): FEHLER: path '$C_PATH' der Snapshot-Quelle ist kein Ordner ohne symbolische Links (dest=$C_DEST)"
+    exit 1
+  fi
+  if ! snapshot_children_guard "$C_DS" "$C_DIR"; then
     echo "$(date '+%F %T'): FEHLER: Snapshot-Quelle $C_DS${C_SUB:+ (path $C_SUB)} enthaelt Unter-Datasets – mit path auf einen Ordner ohne Unter-Datasets begrenzen (dest=$C_DEST)"
     exit 1
   fi
@@ -659,9 +689,8 @@ for ((i=0; i<NUM_SRC; i++)); do
       echo "$(date '+%F %T'): FEHLER: ungueltiger path '$S_PATH' (dest=$S_DEST)"
       exit 1
     fi
-    SNAP_DIR="$MP/.zfs/snapshot/$SNAP${S_SUB:+/$S_SUB}"
-    if ! run_root test -d "$SNAP_DIR"; then
-      echo "$(date '+%F %T'): FEHLER: $SNAP_DIR fehlt im Snapshot (dest=$S_DEST)"
+    if ! SNAP_DIR="$(resolve_strict_dir "$MP/.zfs/snapshot/$SNAP" "$S_SUB")"; then
+      echo "$(date '+%F %T'): FEHLER: Ordner fehlt im Snapshot oder fuehrt ueber einen Link hinaus (dest=$S_DEST)"
       exit 1
     fi
     if [[ "$S_PAR" == "true" ]]; then
