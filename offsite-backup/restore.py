@@ -146,7 +146,15 @@ def build_plan(sources, probe, rid, snapshot, cfg, mode):
         if dataset and not DS_RE.match(dataset):
             problems.append(f"{dest}: Dataset '{dataset}' ungültig")
             continue
-        if path:
+        if path and not path.startswith("/"):
+            # Pfad relativ zum Dataset (wie beim Backup, snapshot_subpath)
+            rel = norm_rel(path)
+            if not dataset or not rel:
+                problems.append(f"{dest}: relativer Pfad '{path}' ohne gültiges Dataset")
+                continue
+            mnt = (ds.get(dataset) or {}).get("mnt") or ("/" + dataset)
+            target = norm_abs(mnt.rstrip("/") + "/" + rel)
+        elif path:
             target = norm_abs(path)
         elif dataset:
             mnt = (ds.get(dataset) or {}).get("mnt")
@@ -162,6 +170,9 @@ def build_plan(sources, probe, rid, snapshot, cfg, mode):
         if whole:
             if dataset in ds:
                 snap_ds = dataset
+                if mode == "orig" and not ds[dataset].get("mounted"):
+                    problems.append(f"{dest}: Dataset {dataset} ist nicht eingehängt")
+                    continue
             else:
                 create = dataset
                 existed = False
@@ -260,6 +271,9 @@ for line in s.splitlines():
     ds[f[0]] = {"mnt": f[1], "mounted": f[2] == "yes", "avail": num(f[3]), "lref": num(f[4]), "used": num(f[5])}
 out["datasets"] = ds
 paths = {}
+for d, rel in req.get("rel_paths", []):
+    m = (ds.get(d) or {}).get("mnt") or ("/" + d)
+    req.setdefault("paths", []).append(m.rstrip("/") + "/" + rel)
 for p in req.get("paths", []):
     q = p
     while q not in ("/", "") and not os.path.lexists(q):
@@ -345,8 +359,9 @@ print(json.dumps(out))
 '''
 
 
-def _probe(paths=(), pbs_vmid=0, tail=80, full_log=False, timeout=60):
+def _probe(paths=(), pbs_vmid=0, tail=80, full_log=False, timeout=60, rel_paths=()):
     req = {"rundir": RUNDIR, "state_root": STATE_ROOT, "screen": SCREEN, "paths": list(paths),
+           "rel_paths": [list(x) for x in rel_paths],
            "pbs_vmid": int(pbs_vmid or 0), "tail": tail, "full_log": full_log}
     b64 = base64.b64encode(json.dumps(req).encode()).decode()
     cmd = ("python3 - " + shlex.quote(b64) + " <<'OFFSITE_PROBE'\n" + _PROBE_PY + "\nOFFSITE_PROBE\n")
@@ -403,6 +418,17 @@ def _candidate_paths(sel):
     return out
 
 
+def _rel_paths(sel):
+    """[Dataset, relativer Pfad] fuer Quellen mit Pfad relativ zum Dataset."""
+    out = []
+    for s in sel:
+        path = (s.get("path") or "").strip()
+        ds = (s.get("dataset") or "").strip().strip("/")
+        if path and not path.startswith("/") and ds and norm_rel(path):
+            out.append([ds, norm_rel(path)])
+    return out
+
+
 def _new_id():
     return datetime.now().strftime("%Y%m%d-%H%M%S")
 
@@ -425,7 +451,7 @@ def preview(dests, snapshot, mode, rid=None):
             return {"ok": False, "message": "Snapshot-Liste der Storage Box nicht abrufbar"}
         if snapshot not in names:
             return {"ok": False, "message": f"Snapshot {snapshot} gibt es auf der Storage Box nicht"}
-    pr = _probe(_candidate_paths(sel), cfg["pbs_vmid"])
+    pr = _probe(_candidate_paths(sel), cfg["pbs_vmid"], rel_paths=_rel_paths(sel))
     if pr is None:
         return {"ok": False, "message": "ZFS-Host nicht erreichbar oder Prüfung fehlgeschlagen"}
     res = build_plan(sel, pr, rid or _new_id(), snapshot, cfg, mode)
