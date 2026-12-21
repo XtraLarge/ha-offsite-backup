@@ -432,13 +432,20 @@ bpc_state() {
   case "$out" in true) printf running ;; false) printf stopped ;; *) printf unknown ;; esac
 }
 pbs() { if (( PBS_VMID > 0 )); then "$PCT" exec "$PBS_VMID" -- "$@"; else "$@"; fi; }
+# Beide Dienste zaehlen: "gestoppt" nur, wenn Proxy UND Backend aus sind
+# (Codex-Befund zu #22: Proxy aus, Backend an galt sonst als gestoppt).
 pbs_state() {
   if (( PBS_VMID > 0 )); then
     local c; c="$(ct_state "$PBS_VMID")"
     [[ "$c" == running ]] || { printf '%s' "$c"; return; }
   fi
-  local a; a="$(pbs systemctl is-active proxmox-backup-proxy.service 2>/dev/null || true)"
-  case "$a" in active|activating|reloading) printf running ;; inactive|failed|deactivating) printf stopped ;; *) printf unknown ;; esac
+  local a b
+  a="$(pbs systemctl is-active proxmox-backup-proxy.service 2>/dev/null || true)"
+  b="$(pbs systemctl is-active proxmox-backup.service 2>/dev/null || true)"
+  local up='^(active|activating|reloading|deactivating)$' down='^(inactive|failed)$'
+  if [[ "$a" =~ $down && "$b" =~ $down ]]; then printf stopped
+  elif [[ "$a" =~ $up || "$b" =~ $up ]]; then printf running
+  else printf unknown; fi
 }
 
 wait_until() {   # timeout_s befehl...
@@ -451,7 +458,7 @@ wait_until() {   # timeout_s befehl...
 }
 bpc_quiet() { [[ -z "$(bpc_procs)" ]]; }
 bpc_up() { [[ "$(bpc_state)" == running && -n "$("$PGREP" -af 'bin/BackupPC( |$)' 2>/dev/null || true)" ]]; }
-pbs_down() { [[ "$(pbs_state)" != running ]] && ! pbs systemctl is-active --quiet proxmox-backup.service 2>/dev/null; }
+pbs_down() { [[ "$(pbs_state)" == stopped ]]; }
 pbs_up() { pbs systemctl is-active --quiet proxmox-backup.service 2>/dev/null && pbs systemctl is-active --quiet proxmox-backup-proxy.service 2>/dev/null; }
 
 svc_stop() {
@@ -691,6 +698,11 @@ do_to_orig() {   # box-orig | side-orig | undo
     done
   fi
 
+  # Ab hier aendert sich der Originalort: Fortschritt anderer Aktionen dorthin
+  # ist ungueltig (Codex-Befund zu #22: nach Zurueckrollen haette ein erneutes
+  # Umschalten fertige Teile uebersprungen und den alten Stand stehen lassen).
+  local a
+  for a in box-orig side-orig undo; do [[ "$a" == "$ACTION" ]] || rm -rf "${SDIR:?}/done-$a"; done
   for ((i = 0; i < N; i++)); do
     if [[ "${KINDS[$i]}" == "-" ]]; then
       say "[$((i+1))/$N] ${I_DEST[$i]}: kein Sicherungs-Snapshot (Ort war vorher nicht vorhanden) – bleibt wie er ist"
