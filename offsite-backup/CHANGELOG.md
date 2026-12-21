@@ -6,8 +6,9 @@
 - **PBS-Container-Restore stellt nie ueber eine vergebene VMID wieder her.** Vorbelegt
   war VMID 901 (der laufende PBS), dazu `pct restore --force` ohne Rueckfrage: ein
   Klick haette den produktiven PBS ueberschrieben. Jetzt: Pruefung im ganzen Cluster
-  (`/etc/pve/nodes/*/{lxc,qemu-server}/<vmid>.conf`), kein `--force`, Rueckfrage im
-  Dashboard; ist die Pruefung nicht moeglich, startet nichts.
+  ueber die Cluster-API (`pvesh get /cluster/resources --type vm`), kein `--force`,
+  Rueckfrage im Dashboard. Ist die Pruefung nicht moeglich (NAS nicht erreichbar,
+  Cluster-Dateisystem nicht verfuegbar, unlesbare Antwort), startet nichts.
 - **Alter BackupPC-Restore gesperrt.** Er stoppte einen falsch benannten Container und
   ueberschrieb dann den Pool des weiterlaufenden BackupPC (`rsync --delete`). Ersatz
   folgt als "Offsite zurueckholen".

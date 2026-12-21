@@ -9,6 +9,7 @@
    BackupPC per rsync --delete ueberschrieben).
 4) Storage-Box-Snapshots: `.zfs/snapshot/<name>`, nirgends `.snapshots/`.
 """
+import json
 import os
 import sys
 import types
@@ -28,6 +29,10 @@ def check(cond, msg):
 
 
 calls = []
+
+
+def resp(ids, rc=0):
+    return json.dumps([{"vmid": i, "type": "lxc"} for i in ids]) + "\n" + f"vmid_check_rc={rc}\n"
 
 
 def fake_ssh(stdout):
@@ -50,15 +55,15 @@ args = ("vzdump-lxc-901.tar.zst", "nas")
 rest = ("local-lvm", "ZPool/PBS-recovered", "ZPool/PBS")
 
 # 1a) vergebene VMID -> abgelehnt, kein Thread
-api._nas_ssh_long = fake_ssh("/etc/pve/nodes/nas/lxc/901.conf\nvmid_check_done\n")
+api._nas_ssh_long = fake_ssh(resp([100, 901]))
 ok, msg = api.start_pbs_lxc_restore(*args, "901", *rest)
 check(ok is False and "bereits vergeben" in msg, f"VMID 901 vergeben -> abgelehnt ({msg[:60]})")
 check(not started, "kein Restore-Thread gestartet")
-check(any("/etc/pve/nodes/*/lxc/901.conf" in c and "qemu-server/901.conf" in c for c in calls),
-      "Pruefung clusterweit fuer LXC und VM")
+check(any("pvesh get /cluster/resources --type vm" in c for c in calls),
+      "Pruefung clusterweit ueber die Cluster-API (LXC und VM)")
 
 # 1b) VM mit der VMID (nicht nur LXC) -> abgelehnt
-api._nas_ssh_long = fake_ssh("/etc/pve/nodes/gvmhp/qemu-server/9901.conf\nvmid_check_done\n")
+api._nas_ssh_long = fake_ssh('[{"vmid": 9901, "type": "qemu"}]\nvmid_check_rc=0\n')
 ok, msg = api.start_pbs_lxc_restore(*args, "9901", *rest)
 check(ok is False, "VMID als VM vergeben -> abgelehnt")
 
@@ -69,18 +74,35 @@ check(ok is False and "nicht möglich" in msg, "NAS nicht erreichbar -> nichts g
 api._nas_ssh_long = fake_ssh("unvollstaendig")
 ok, msg = api.start_pbs_lxc_restore(*args, "9901", *rest)
 check(ok is False, "unvollstaendige Antwort -> nichts gestartet")
+# Codex-Befund #21: Cluster-Dateisystem nicht verfuegbar -> pvesh rc!=0 -> nicht pruefbar
+api._nas_ssh_long = fake_ssh("\nvmid_check_rc=255\n")
+ok, msg = api.start_pbs_lxc_restore(*args, "9901", *rest)
+check(ok is False and "nicht möglich" in msg, "pmxcfs/pvesh nicht verfuegbar -> nichts gestartet")
+api._nas_ssh_long = fake_ssh("kein json\nvmid_check_rc=0\n")
+ok, msg = api.start_pbs_lxc_restore(*args, "9901", *rest)
+check(ok is False, "unlesbare Antwort -> nichts gestartet")
+api._nas_ssh_long = fake_ssh('{"vmid": 1}\nvmid_check_rc=0\n')
+ok, msg = api.start_pbs_lxc_restore(*args, "9901", *rest)
+check(ok is False, "keine Liste -> nichts gestartet")
+api._nas_ssh_long = fake_ssh("vmid_check_done\n")
+ok, msg = api.start_pbs_lxc_restore(*args, "9901", *rest)
+check(ok is False, "alte Marker-Antwort ohne Pruefergebnis -> nichts gestartet")
 
 # 1d) ungueltige VMID
 for bad in ("abc", "50", ""):
-    api._nas_ssh_long = fake_ssh("vmid_check_done\n")
+    api._nas_ssh_long = fake_ssh(resp([]))
     ok, msg = api.start_pbs_lxc_restore(*args, bad, *rest)
     check(ok is False, f"VMID {bad!r} -> abgelehnt")
 check(not started, "weiterhin kein Thread")
 
 # 1e) freie VMID -> gestartet, Praefix-Falle 990 vs 9901
-api._nas_ssh_long = fake_ssh("/etc/pve/nodes/nas/lxc/99010.conf\nvmid_check_done\n")
+api._nas_ssh_long = fake_ssh(resp([990, 99010, 901]))
 ok, msg = api.start_pbs_lxc_restore(*args, "9901", *rest)
-check(ok is True and len(started) == 1, "freie VMID 9901 -> gestartet (99010 zaehlt nicht)")
+check(ok is True and len(started) == 1, "freie VMID 9901 -> gestartet (990/99010 zaehlen nicht)")
+# leerer Cluster (Neuaufbau nach Totalverlust) ist gueltig
+api._nas_ssh_long = fake_ssh(resp([]))
+ok, msg = api.start_pbs_lxc_restore(*args, "9901", *rest)
+check(ok is True and len(started) == 2, "leerer Cluster -> VMID frei, gestartet")
 
 src = open(os.path.join(HERE, "..", "offsite-backup", "api.py"), encoding="utf-8").read()
 # 2) kein --force
