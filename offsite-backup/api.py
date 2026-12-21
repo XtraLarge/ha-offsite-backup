@@ -5,6 +5,7 @@ import re
 from collections import deque
 import logging
 import os
+import shlex
 import subprocess
 import threading
 import time
@@ -14,6 +15,8 @@ from socketserver import ThreadingMixIn
 import ssl
 import urllib.parse
 import urllib.request
+
+import restore as offsite_restore
 
 PORT = 8099
 INGRESS_PATH = os.environ.get("INGRESS_PATH", "")
@@ -457,6 +460,11 @@ def _cleanup_nas_run(keep_resume=False):
         f"pkill -f '{REMOTE_RUNDIR}/backup_nas.sh' 2>/dev/null; "
         f"pkill -f '{REMOTE_RUNDIR}/nas_bootstrap.sh' 2>/dev/null; "
         r"pkill -f 'ctl-rsync-offline|\.zfs/snapshot/pre_rsync' 2>/dev/null; "
+        # ssh-agent des Laufs (Key im RAM) gezielt beenden, falls der Bootstrap
+        # ihn nicht mehr selbst beenden konnte (Befund 2026-12-21: Waise nach Abbruch).
+        f"a=$(cat {REMOTE_RUNDIR}/agent.pid 2>/dev/null); "
+        "case \"$a\" in ''|*[!0-9]*) ;; *) [ \"$(ps -o comm= -p \"$a\" 2>/dev/null)\" = ssh-agent ] "
+        "&& kill \"$a\" 2>/dev/null ;; esac; "
     )
     if not keep_resume:
         cmd += (
@@ -472,6 +480,10 @@ def _cleanup_nas_run(keep_resume=False):
 def trigger_backup(_auto=False):
     if _nas_backup_state(force=True)["class"] in ("running", "stalled", "finished"):
         return False, "Backup läuft bereits"
+    why = offsite_restore.blocks_backup()
+    if why:
+        log.warning("Offsite-Backup nicht gestartet: %s", why)
+        return False, f"Backup nicht gestartet: {why}"
     if not _auto:
         # Manueller/geplanter Start = frische Absicht: Abbruch-Marker löschen,
         # Resume-Zähler zurücksetzen.
@@ -754,6 +766,12 @@ def _maybe_fire_resume():
             and not os.path.exists(ABORT_MARKER)
             and not os.path.exists(PERMANENT_FAIL_MARKER)
             and _auto_resume_enabled()):
+        why = offsite_restore.blocks_backup()
+        if why:
+            # Kein Versuch verbrauchen: nach der Rueckholung erneut pruefen.
+            _resume["next_at"] = time.time() + RESUME_BACKOFF_SECS
+            log.info("Auto-Resume zurückgestellt: %s", why)
+            return
         _resume["attempts"] += 1
         _resume["next_at"] = 0.0
         log.warning("Auto-Resume #%d des Offsite-Backups wird gestartet", _resume["attempts"])
@@ -916,6 +934,10 @@ def _maybe_resume_catchup(now=None):
                  CATCHUP_IDLE_SECS // 60)
         return False
     if now - _catchup["idle_since"] < CATCHUP_IDLE_SECS:
+        return False
+    why = offsite_restore.blocks_backup()
+    if why:
+        log.info("Etappen-Modus: Fortsetzung zurückgestellt: %s", why)
         return False
     _catchup["idle_since"] = 0.0
     log.warning("Etappen-Modus: BackupPC seit %d min ruhig – setze Offsite-Lauf fort (Etappe %s)",
@@ -1345,11 +1367,17 @@ def get_pve_task_status(pve_node, upid):
 
 
 
-# ── PBS LXC Container Recovery ─────────────────────────────────────────────
+# ── PBS-Container wiederherstellen (aus vzdump auf dem ZFS-Host) ────────────
+# Die Daten (Datastore, vzdump-Ablage) holt "Offsite zurückholen" von der
+# Storage Box; diese Karte erzeugt nur den PBS-Container neu, aus einer vzdump-
+# Datei, die auf dem ZFS-Host liegt. Kein Hetzner-Zugriff, kein Schlüssel auf
+# der Platte (früher: nas_hetzner_key), kein Überschreiben eines Gastes.
 
 PBS_LXC_STATUS_FILE = "/data/pbs_lxc_restore_status.json"
 PBS_LXC_LOG_FILE    = "/data/logs/pbs_lxc_restore.log"
 _PBS_LXC_THREAD = None
+VZDUMP_RE = re.compile(r"^vzdump-lxc-(\d+)-(\d{4})_(\d{2})_(\d{2})-(\d{2})_(\d{2})_(\d{2})\.tar(\.(zst|gz|lzo))?$")
+STORAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 def _pbs_lxc_log(msg):
     os.makedirs("/data/logs", exist_ok=True)
@@ -1374,11 +1402,9 @@ def get_pbs_lxc_restore_status():
     try:
         with open(PBS_LXC_STATUS_FILE) as f:
             st = json.load(f)
-        # Log-Tail anhängen
         try:
             with open(PBS_LXC_LOG_FILE) as f:
-                # bounded tail statt Vollladung: haelt nur die letzten 30
-                # Zeilen im RAM, egal wie gross die Datei ist
+                # bounded tail statt Vollladung
                 lines = list(deque(f, maxlen=30))
             st["log_tail"] = "".join(lines)
         except Exception:
@@ -1387,49 +1413,67 @@ def get_pbs_lxc_restore_status():
     except Exception:
         return {"status": "idle", "step": "", "msg": "", "error": "", "log_tail": ""}
 
-def list_vzdump_snapshots():
-    """Listet vzdump-lxc-*-Dateien auf Hetzner via rsync --list-only (OFFSITE_KEY)."""
+
+def _dump_dir_spec():
+    """Wo liegen die vzdump-Dateien auf dem ZFS-Host? Abgeleitet aus
+    pbs_lxc_hetzner_dump_path (Pfad wie auf der Storage Box) und der passenden
+    Sicherungsquelle. Rückgabe (fester Pfad, Dataset, Rest) – genau eins von
+    Pfad oder Dataset ist gesetzt."""
     opts = read_options()
-    host = opts.get("offsite_host", "")
-    user = opts.get("offsite_user", "")
-    port = int(opts.get("offsite_port", 23))
-    base = opts.get("offsite_path", "/home")
-    dump_path = opts.get("pbs_lxc_hetzner_dump_path", "ZPool/VMGuest/VMBackup/dump")
-    if not host or not user or not os.path.exists(OFFSITE_KEY):
-        return None, "Offsite-Verbindung nicht konfiguriert"
-    ssh_opt = (f"ssh -p {port} -i {OFFSITE_KEY} "
-               f"-o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=15")
-    cmd = ["rsync", "-e", ssh_opt, "--list-only",
-           f"{user}@{host}:{base}/{dump_path}/"]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    except Exception as e:
-        return None, str(e)
-    if r.returncode not in (0, 23):
-        return None, f"rsync rc={r.returncode}: {r.stderr.strip()[:200]}"
+    rel = (opts.get("pbs_lxc_hetzner_dump_path") or "ZPool/VMGuest/VMBackup/dump").strip().strip("/")
+    best = None
+    for s in opts.get("backup_sources") or []:
+        dest = (s.get("dest") or "").strip().strip("/")
+        if dest and (rel == dest or rel.startswith(dest + "/")) and (best is None or len(dest) > len(best[0])):
+            best = (dest, s)
+    if best is None:
+        return "/" + rel, "", ""
+    dest, s = best
+    rest = rel[len(dest):].strip("/")
+    path = (s.get("path") or "").strip().rstrip("/")
+    if path:
+        return (path + ("/" + rest if rest else "")), "", ""
+    return "", (s.get("dataset") or "").strip().strip("/"), rest
+
+
+def list_vzdump_snapshots():
+    """vzdump-lxc-Dateien in der vzdump-Ablage auf dem ZFS-Host."""
+    fixed, dataset, rest = _dump_dir_spec()
+    if fixed:
+        head = f"d={shlex.quote(fixed)}"
+    else:
+        head = (f"m=$(zfs get -H -o value mountpoint {shlex.quote(dataset)} 2>/dev/null) || m=''; "
+                f"d=\"$m\"/{shlex.quote(rest)}")
+    cmd = (head + '; echo "DIR=$d"; [ -d "$d" ] || { echo __NODIR__; exit 0; }; '
+           'for f in "$d"/vzdump-lxc-*; do [ -f "$f" ] && stat -c "%s|%Y|%n" "$f"; done; true')
+    r = _nas_ssh(cmd, timeout=30)
+    if r is None or r.returncode != 0:
+        return None, "ZFS-Host nicht erreichbar"
+    out = r.stdout or ""
+    d = next((l[4:] for l in out.splitlines() if l.startswith("DIR=")), "")
+    if "__NODIR__" in out:
+        return None, (f"vzdump-Ablage {d or '?'} gibt es (noch) nicht – nach einem Totalverlust zuerst "
+                      "die Quelle mit der vzdump-Ablage über „Offsite zurückholen“ zurückholen")
     result = []
-    for line in r.stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 5:
+    for line in out.splitlines():
+        parts = line.split("|", 2)
+        if len(parts) != 3:
             continue
-        fname = parts[4]
-        if not (fname.startswith("vzdump-lxc-") and fname.endswith(".tar.zst")):
+        fname = os.path.basename(parts[2])
+        m = VZDUMP_RE.match(fname)
+        if not m:
             continue
-        try:
-            size_bytes = int(parts[1].replace(",", ""))
-        except ValueError:
-            size_bytes = 0
-        result.append({
-            "filename": fname,
-            "size_bytes": size_bytes,
-            "size_gb": round(size_bytes / 1024**3, 2),
-            "date_str": parts[2],  # YYYY/MM/DD
-        })
-    result.sort(key=lambda x: x["date_str"], reverse=True)
+        size = int(parts[0]) if parts[0].isdigit() else 0
+        result.append({"filename": fname, "vmid": int(m.group(1)), "size_bytes": size,
+                       "size_gb": round(size / 1024 ** 3, 2),
+                       "date_str": f"{m.group(2)}-{m.group(3)}-{m.group(4)} {m.group(5)}:{m.group(6)}",
+                       "path": parts[2]})
+    result.sort(key=lambda x: x["filename"], reverse=True)
     return result, None
 
+
 def _nas_ssh_long(remote_cmd, timeout=7200):
-    """Wie _nas_ssh aber mit langem Timeout für rsync-Operationen."""
+    """Wie _nas_ssh aber mit langem Timeout."""
     opts = read_options()
     host = opts.get("zfs_storage_host", "")
     user = opts.get("zfs_storage_user", "root") or "root"
@@ -1444,116 +1488,47 @@ def _nas_ssh_long(remote_cmd, timeout=7200):
         _pbs_lxc_log(f"_nas_ssh_long Exception: {e}")
         return None
 
-def _do_pbs_lxc_restore(vzdump_file, pve_node, target_vmid, os_storage,
-                         data_zfs_dataset, offsite_pbs_path, offsite_snapshot=""):
-    """Background-Thread: PBS-Container vollständig wiederherstellen."""
+
+def _do_pbs_lxc_restore(dump_path, target_vmid, os_storage, start_after, original_vmid):
+    """Hintergrund-Thread: PBS-Container aus einer vzdump-Datei neu anlegen."""
     def step(n, msg):
-        _pbs_lxc_log(f"[Schritt {n}/5] {msg}")
-        _pbs_lxc_status_write("running", f"Schritt {n}/5", msg)
+        _pbs_lxc_log(f"[Schritt {n}/3] {msg}")
+        _pbs_lxc_status_write("running", f"Schritt {n}/3", msg)
     try:
-        opts = read_options()
-        offsite_host = opts.get("offsite_host", "")
-        offsite_user = opts.get("offsite_user", "")
-        offsite_port = int(opts.get("offsite_port", 23))
-        offsite_base = opts.get("offsite_path", "/home")
-        nas_hetzner_key = opts.get("nas_hetzner_key", "/root/offsite-restore/id_ed25519_restore")
         vmid = int(target_vmid)
-        tmp_dir = "/tmp/pbs-lxc-restore"
-        dump_path = opts.get('pbs_lxc_hetzner_dump_path', 'ZPool/VMGuest/VMBackup/dump')
-        if offsite_snapshot:
-            snap_base = f"{offsite_base}/.zfs/snapshot/{offsite_snapshot}"
-        else:
-            snap_base = offsite_base
-        vzdump_remote_path = f"{snap_base}/{dump_path}/{vzdump_file}"
-        vzdump_local = f"{tmp_dir}/{vzdump_file}"
-        data_mount = f"/{data_zfs_dataset}"
-        pbs_src = f"{snap_base}/{offsite_pbs_path}/"
-        pbs_dst = f"{data_mount}/"
+        q = shlex.quote(dump_path)
+        step(1, f"Prüfe {os.path.basename(dump_path)} ...")
+        r = _nas_ssh_long(f"test -f {q} && echo dump_ok", timeout=30)
+        if not r or "dump_ok" not in (r.stdout or ""):
+            raise RuntimeError(f"vzdump-Datei fehlt: {dump_path}")
 
-        # Schritt 1: vzdump von Hetzner → NAS
-        step(1, f"Lade {vzdump_file} von Hetzner → NAS ...")
-        r = _nas_ssh_long(f"""
-set -e
-mkdir -p {tmp_dir}
-rsync -a --info=progress2 \
-  -e "ssh -p {offsite_port} -i {nas_hetzner_key} -o BatchMode=yes -o StrictHostKeyChecking=no" \
-  "{offsite_user}@{offsite_host}:{vzdump_remote_path}" \
-  "{tmp_dir}/"
-echo "vzdump_ok"
-""", timeout=3600)
+        step(2, f"Lege Container {vmid} an (pct restore, Storage {os_storage}) ...")
+        r = _nas_ssh_long(f"pct restore {vmid} {q} --storage {shlex.quote(os_storage)} 2>&1; "
+                          "echo \"pct_restore_done:$?\"", timeout=3600)
         out = (r.stdout or "") if r else ""
-        if not r or r.returncode != 0 or "vzdump_ok" not in out:
-            err = (r.stderr.strip()[-400:] if r else "NAS SSH nicht verfügbar")
-            raise RuntimeError(f"Schritt 1 fehlgeschlagen: {err}")
-
-        # Schritt 2: ZFS-Dataset anlegen
-        step(2, f"Erstelle ZFS-Dataset {data_zfs_dataset} ...")
-        r = _nas_ssh_long(f"""
-set -e
-if ! zfs list {data_zfs_dataset} >/dev/null 2>&1; then
-  zfs create -p {data_zfs_dataset}
-  echo "dataset_created"
-else
-  echo "dataset_exists"
-fi
-""", timeout=30)
-        if not r or r.returncode != 0:
-            err = (r.stderr.strip()[-200:] if r else "NAS SSH Fehler")
-            raise RuntimeError(f"Schritt 2 fehlgeschlagen: {err}")
-        _pbs_lxc_log(f"ZFS: {(r.stdout or '').strip()}")
-
-        # Schritt 3: pct restore (direkt auf NAS via SSH)
-        step(3, f"Stelle LXC {vmid} auf {pve_node} wieder her (pct restore) ...")
-        r = _nas_ssh_long(f"""
-set -e
-pct restore {vmid} {vzdump_local} \
-  --storage {os_storage} \
-  --mp0 {data_mount},mp=/PBS \
-  2>&1
-echo "pct_restore_done:$?"
-""", timeout=1800)
-        out = (r.stdout or "") if r else ""
-        if not r or ("pct_restore_done:0" not in out):
+        if not r or "pct_restore_done:0" not in out:
             err = out[-400:] if out else ((r.stderr.strip()[-400:] if r else "NAS SSH Fehler"))
-            raise RuntimeError(f"Schritt 3 pct restore Fehler: {err}")
-        _pbs_lxc_log(f"pct restore Output: {out[-200:]}")
+            raise RuntimeError(f"pct restore fehlgeschlagen: {err}")
+        _pbs_lxc_log(f"pct restore: {out.strip()[-300:]}")
 
-        # Schritt 4: PBS-Daten von Hetzner → Dataset syncen
-        step(4, f"Sync PBS-Daten von Hetzner → {data_zfs_dataset} ...")
-        r = _nas_ssh_long(f"""
-set -e
-mkdir -p {pbs_dst}
-rsync -a --info=progress2 \
-  -e "ssh -p {offsite_port} -i {nas_hetzner_key} -o BatchMode=yes -o StrictHostKeyChecking=no" \
-  "{offsite_user}@{offsite_host}:{pbs_src}" \
-  "{pbs_dst}"
-echo "pbs_sync_ok"
-""", timeout=21600)
-        out = (r.stdout or "") if r else ""
-        if not r or (r.returncode not in (0, 24)) or "pbs_sync_ok" not in out:
-            err = (r.stderr.strip()[-400:] if r else "NAS SSH Fehler")
-            raise RuntimeError(f"Schritt 4 rsync PBS-Daten Fehler: {err}")
-
-        # Schritt 5: Container starten
-        step(5, f"Starte LXC {vmid} ...")
-        r = _nas_ssh_long(f"""
-pct start {vmid} 2>&1
-echo "start_done:$?"
-""", timeout=60)
-        out = (r.stdout or "") if r else ""
-        if not r or "start_done:0" not in out:
-            _pbs_lxc_log(f"WARN: pct start Fehler (manuell starten): {out[-200:]}")
-        else:
+        if start_after:
+            step(3, f"Starte Container {vmid} ...")
+            r = _nas_ssh_long(f"pct start {vmid} 2>&1; echo \"start_done:$?\"", timeout=120)
+            out = (r.stdout or "") if r else ""
+            if not r or "start_done:0" not in out:
+                raise RuntimeError(f"Container angelegt, Start fehlgeschlagen: {out[-300:]}")
             _pbs_lxc_log("Container gestartet.")
-
-        # Cleanup
-        _nas_ssh_long(f"rm -rf {tmp_dir}", timeout=60)
-        _pbs_lxc_log("PBS-Container-Recovery abgeschlossen.")
-        _pbs_lxc_status_write("done", "Fertig", "PBS-Container erfolgreich wiederhergestellt")
-
+            _pbs_lxc_status_write("done", "Fertig", f"PBS-Container {vmid} angelegt und gestartet")
+        else:
+            msg = (f"Container {vmid} angelegt, NICHT gestartet: der ursprüngliche PBS (VMID {original_vmid}) "
+                   "existiert noch – gleiche Netzwerk-Einstellungen und gleicher Datastore. "
+                   "Vor einem Start Netzwerk und Datastore-Einbindung anpassen.")
+            _pbs_lxc_log(msg)
+            _pbs_lxc_status_write("done", "Fertig (nicht gestartet)", msg)
     except Exception as e:
         _pbs_lxc_log(f"FEHLER: {e}")
         _pbs_lxc_status_write("error", "", "", str(e))
+
 
 def _vmid_in_use(vmid):
     """True/False: ist die VMID irgendwo im Cluster vergeben? None: nicht pruefbar.
@@ -1586,24 +1561,27 @@ def _vmid_in_use(vmid):
 _PBS_LXC_START_LOCK = threading.Lock()
 
 
-def start_pbs_lxc_restore(vzdump_file, pve_node, target_vmid, os_storage,
-                           data_zfs_dataset, offsite_pbs_path, offsite_snapshot=""):
+def start_pbs_lxc_restore(vzdump_file, target_vmid, os_storage):
     if not _PBS_LXC_START_LOCK.acquire(blocking=False):
         return False, "Ein Start läuft bereits"
     try:
-        return _start_pbs_lxc_restore_locked(vzdump_file, pve_node, target_vmid, os_storage,
-                                             data_zfs_dataset, offsite_pbs_path, offsite_snapshot)
+        return _start_pbs_lxc_restore_locked(vzdump_file, target_vmid, os_storage)
     finally:
         _PBS_LXC_START_LOCK.release()
 
 
-def _start_pbs_lxc_restore_locked(vzdump_file, pve_node, target_vmid, os_storage,
-                                  data_zfs_dataset, offsite_pbs_path, offsite_snapshot=""):
+def _start_pbs_lxc_restore_locked(vzdump_file, target_vmid, os_storage):
     global _PBS_LXC_THREAD
     if _PBS_LXC_THREAD and _PBS_LXC_THREAD.is_alive():
         return False, "Restore läuft bereits"
-    if not vzdump_file or not target_vmid or not os_storage or not data_zfs_dataset:
+    vzdump_file = (vzdump_file or "").strip()
+    os_storage = (os_storage or "").strip()
+    if not vzdump_file or not target_vmid or not os_storage:
         return False, "Pflichtfelder fehlen"
+    if not VZDUMP_RE.match(vzdump_file):
+        return False, "vzdump-Datei ungültig"
+    if not STORAGE_RE.match(os_storage):
+        return False, "Storage-Name ungültig"
     # Nie ueber einen vorhandenen Gast wiederherstellen (Befund 2026-12-21: vorbelegt
     # war VMID 901 = laufender PBS, dazu pct restore --force -> ein Klick haette ihn
     # ueberschrieben). Ist die Pruefung nicht moeglich, wird abgebrochen.
@@ -1619,233 +1597,54 @@ def _start_pbs_lxc_restore_locked(vzdump_file, pve_node, target_vmid, os_storage
     if used:
         return False, (f"VMID {vmid_int} ist im Cluster bereits vergeben – eine Wiederherstellung "
                        "würde diesen Gast überschreiben. Bitte eine freie VMID wählen.")
-    target_vmid = vmid_int
-    # Log rotieren
+    # Läuft der ursprüngliche PBS noch, wird der neue Container nicht gestartet:
+    # gleiche IP, gleicher Datastore – zwei PBS auf einem Datastore wären schädlich.
+    try:
+        original = int(read_options().get("pbs_lxc_vmid") or 0)
+    except (TypeError, ValueError):
+        original = 0
+    orig_present = _vmid_in_use(original) if original else False
+    if orig_present is None:
+        return False, "Prüfung des ursprünglichen PBS nicht möglich – nichts gestartet"
+    dumps, err = list_vzdump_snapshots()
+    if dumps is None:
+        return False, err
+    dump = next((d for d in dumps if d["filename"] == vzdump_file), None)
+    if dump is None:
+        return False, f"{vzdump_file} liegt nicht in der vzdump-Ablage"
     try:
         if os.path.exists(PBS_LXC_LOG_FILE):
             os.rename(PBS_LXC_LOG_FILE, PBS_LXC_LOG_FILE + ".bak")
     except Exception:
         pass
-    _pbs_lxc_status_write("running", "Initialisierung", "Recovery wird gestartet...")
-    _pbs_lxc_log(f"Starte Recovery: {vzdump_file}, Node={pve_node}, VMID={target_vmid}, Storage={os_storage}, Dataset={data_zfs_dataset}, Snapshot='{offsite_snapshot}'")
+    _pbs_lxc_status_write("running", "Initialisierung", "Wird gestartet...")
+    _pbs_lxc_log(f"Starte: {vzdump_file} -> VMID {vmid_int}, Storage {os_storage}, "
+                 f"Start danach: {'ja' if not orig_present else 'nein (Original-PBS vorhanden)'}")
     _PBS_LXC_THREAD = threading.Thread(
         target=_do_pbs_lxc_restore,
-        args=(vzdump_file, pve_node, target_vmid, os_storage, data_zfs_dataset, offsite_pbs_path, offsite_snapshot),
+        args=(dump["path"], vmid_int, os_storage, not orig_present, original),
         daemon=True,
     )
     _PBS_LXC_THREAD.start()
-    return True, "Recovery gestartet"
+    return True, "Wiederherstellung gestartet"
 
-# ── BackupPC Docker Restore ─────────────────────────────────────────────────
 
-BPPC_STATUS_FILE = "/data/backuppc_restore_status.json"
-BPPC_LOG_FILE    = "/data/logs/backuppc_restore.log"
-_BPPC_THREAD = None
+# ── Offsite zurückholen (restore.py) ────────────────────────────────────────
 
-def _bppc_log(msg):
-    os.makedirs("/data/logs", exist_ok=True)
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    line = f"{ts} | {msg}\n"
-    log.info("BackupPC-Recovery: %s", msg)
-    try:
-        with open(BPPC_LOG_FILE, "a") as f:
-            f.write(line)
-    except Exception:
-        pass
+def _box_snapshot_names():
+    data, err = list_snapshots()
+    if data is None:
+        return None
+    return {s.get("name") for s in (data.get("snapshots") or []) if s.get("name")}
 
-def _bppc_status_write(status, step="", msg="", error=""):
-    data = {"status": status, "step": step, "msg": msg, "error": error, "ts": time.time()}
-    try:
-        with open(BPPC_STATUS_FILE, "w") as f:
-            json.dump(data, f)
-    except Exception:
-        pass
 
-def get_bppc_restore_status():
-    try:
-        with open(BPPC_STATUS_FILE) as f:
-            st = json.load(f)
-        try:
-            with open(BPPC_LOG_FILE) as f:
-                # bounded tail statt Vollladung: siehe read_log()
-                lines = list(deque(f, maxlen=30))
-            st["log_tail"] = "".join(lines)
-        except Exception:
-            st["log_tail"] = ""
-        return st
-    except Exception:
-        return {"status": "idle", "step": "", "msg": "", "error": "", "log_tail": ""}
+def _backup_active():
+    return _nas_backup_state(force=True)["class"] in _RUNNING_CLASSES
 
-def _do_bppc_restore(docker_host, container_name, data_path, config_path,
-                     home_path, sshconfig_path, offsite_snapshot=""):
-    """Background-Thread: BackupPC-Docker vollständig von Hetzner wiederherstellen."""
-    def step(n, msg):
-        _bppc_log(f"[Schritt {n}/4] {msg}")
-        _bppc_status_write("running", f"Schritt {n}/4", msg)
-    try:
-        opts = read_options()
-        offsite_host  = opts.get("offsite_host", "")
-        offsite_user  = opts.get("offsite_user", "")
-        offsite_port  = int(opts.get("offsite_port", 23))
-        offsite_base  = opts.get("offsite_path", "/home")
-        nas_key       = opts.get("nas_hetzner_key", "/root/offsite-restore/id_ed25519_restore")
 
-        # SMTP des BackupPC-Containers: kommt aus den Optionen. Frueher standen
-        # hier feste interne Hostnamen - die gehoeren nicht in ein oeffentliches
-        # Repo. Ist nichts gesetzt, werden die -e Flags einfach weggelassen.
-        _smtp_host   = str(opts.get("backuppc_smtp_host", "") or "").strip()
-        _smtp_domain = str(opts.get("backuppc_smtp_domain", "") or "").strip()
-        smtp_env = ""
-        if _smtp_host:
-            smtp_env += '\n    -e "SMTP_HOST=' + _smtp_host + '" \\'
-        if _smtp_domain:
-            smtp_env += '\n    -e "SMTP_MAIL_DOMAIN=' + _smtp_domain + '" \\'
-
-        # Snapshot-Präfix für Pfade
-        if offsite_snapshot:
-            snap_prefix = f"{offsite_base}/.zfs/snapshot/{offsite_snapshot}"
-        else:
-            snap_prefix = offsite_base
-
-        ssh_e = (f"ssh -i {nas_key} -p {offsite_port} "
-                 f"-o BatchMode=yes -o StrictHostKeyChecking=no")
-
-        # Schritt 1: BackupPC Container stoppen (über NAS per pct exec)
-        step(1, f"Stoppe BackupPC-Container '{container_name}' ...")
-        r = _nas_ssh_long(f"""
-set -e
-pct exec 900 -- docker stop {container_name} 2>&1 || true
-echo "stop_done"
-""", timeout=60)
-        out = (r.stdout or "") if r else ""
-        if not r or "stop_done" not in out:
-            err = (r.stderr.strip()[-200:] if r else "NAS SSH nicht verfügbar")
-            raise RuntimeError(f"Schritt 1 fehlgeschlagen: {err}")
-        _bppc_log(f"Container gestoppt. Output: {out.strip()[-100:]}")
-
-        # Schritt 2: 4x rsync Hetzner → NAS
-        step(2, "Synchronisiere Daten von Hetzner → NAS (4 Pfade) ...")
-
-        rsync_pairs = [
-            (f"{snap_prefix}/ZPool/BackupPC/",              f"{data_path}/"),
-            (f"{snap_prefix}/ZPool/Docker/backuppc/config/", f"{config_path}/"),
-            (f"{snap_prefix}/ZPool/Docker/backuppc/home/",   f"{home_path}/"),
-            (f"{snap_prefix}/ZPool/Docker/backuppc/ssh_config/", f"{sshconfig_path}/"),
-        ]
-
-        for idx, (src, dst) in enumerate(rsync_pairs, 1):
-            _bppc_log(f"  rsync {idx}/4: {src} → {dst}")
-            r = _nas_ssh_long(f"""
-set -e
-mkdir -p "{dst}"
-rsync -avz --delete \\
-  -e "{ssh_e}" \\
-  "{offsite_user}@{offsite_host}:{src}" \\
-  "{dst}"
-echo "rsync_{idx}_ok"
-""", timeout=21600)
-            out = (r.stdout or "") if r else ""
-            if not r or (r.returncode not in (0, 24)) or f"rsync_{idx}_ok" not in out:
-                err = (r.stderr.strip()[-400:] if r else "NAS SSH Fehler")
-                raise RuntimeError(f"Schritt 2 rsync {idx}/4 fehlgeschlagen: {err}")
-            _bppc_log(f"  rsync {idx}/4 OK")
-
-        # Schritt 3: Container starten oder neu anlegen
-        step(3, f"Starte/erstelle BackupPC-Container '{container_name}' ...")
-        r = _nas_ssh_long(f"""
-set -e
-if pct exec 900 -- docker inspect {container_name} >/dev/null 2>&1; then
-  pct exec 900 -- docker start {container_name} 2>&1
-  echo "start_done:$?"
-else
-  echo "Container existiert nicht - lege neu an..."
-  # Image pruefen / pull / load
-  if ! pct exec 900 -- docker inspect --type=image adferrand/backuppc:4.4.0-9 >/dev/null 2>&1; then
-    echo "Image nicht lokal vorhanden - versuche pull..."
-    if ! pct exec 900 -- docker pull adferrand/backuppc:4.4.0-9 2>&1; then
-      echo "Pull fehlgeschlagen - lade aus lokalem Archiv..."
-      pct exec 900 -- docker load -i /ZPool/Docker/_DockerCreate/backuppc-image.tar.gz 2>&1
-    fi
-  fi
-  # Container anlegen und starten
-  pct exec 900 -- docker run -d \\
-    --name {container_name} \\
-    -h {container_name} \\
-    --restart=unless-stopped \\
-    -p 8080:8080 \\
-    --user=0:0 \\
-    -e "TZ=Europe/Berlin" \\{smtp_env}
-    -v "{config_path}:/etc/backuppc" \\
-    -v "{home_path}:/home/backuppc" \\
-    -v "{sshconfig_path}:/etc/ssh/ssh_config" \\
-    -v "{data_path}:/data/backuppc" \\
-    adferrand/backuppc:4.4.0-9 2>&1
-  echo "start_done:$?"
-fi
-""", timeout=300)
-        out = (r.stdout or "") if r else ""
-        if not r or "start_done:0" not in out:
-            _bppc_log(f"WARN: docker start/run Fehler (ggf. manuell starten): {out[-200:]}")
-        else:
-            _bppc_log("Container gestartet.")
-
-        # Schritt 4: Smoke-Test HTTP GET http://<docker_host>:8080
-        step(4, f"Smoke-Test: HTTP GET http://{docker_host}:8080 ...")
-        import urllib.request as _ureq
-        smoke_ok = False
-        for attempt in range(1, 6):
-            _bppc_log(f"  Smoke-Test Versuch {attempt}/5 ...")
-            try:
-                req = _ureq.Request(f"http://{docker_host}:8080",
-                                    method="GET")
-                with _ureq.urlopen(req, timeout=30) as resp:
-                    if resp.status < 500:
-                        smoke_ok = True
-                        break
-            except Exception as se:
-                _bppc_log(f"  Versuch {attempt} fehlgeschlagen: {se}")
-                if attempt < 5:
-                    time.sleep(10)
-
-        if smoke_ok:
-            _bppc_log("Smoke-Test bestanden.")
-        else:
-            _bppc_log("WARN: Smoke-Test fehlgeschlagen — Container läuft möglicherweise noch nicht.")
-
-        _bppc_log("BackupPC-Recovery abgeschlossen.")
-        _bppc_status_write("done", "Fertig", "BackupPC erfolgreich wiederhergestellt")
-
-    except Exception as e:
-        _bppc_log(f"FEHLER: {e}")
-        _bppc_status_write("error", "", "", str(e))
-
-def start_bppc_restore(docker_host, container_name, data_path, config_path,
-                       home_path, sshconfig_path, offsite_snapshot=""):
-    global _BPPC_THREAD
-    if _BPPC_THREAD and _BPPC_THREAD.is_alive():
-        return False, "Restore läuft bereits"
-    # Gesperrt (Befund 2026-12-21): stoppte einen falsch benannten Container und
-    # ueberschrieb dann per rsync --delete den Pool des weiterlaufenden BackupPC,
-    # Pfade fest verdrahtet, 6-h-Timeout bei einem Transfer von Tagen. Ersatz:
-    # "Offsite zurückholen" (Rückhol-Mechanismus, folgt).
-    return False, ("Gesperrt: Diese Rückholung war fehlerhaft (falscher Container, Pool wurde "
-                   "bei laufendem BackupPC überschrieben). Ersatz folgt als „Offsite zurückholen“.")
-    try:
-        if os.path.exists(BPPC_LOG_FILE):
-            os.rename(BPPC_LOG_FILE, BPPC_LOG_FILE + ".bak")
-    except Exception:
-        pass
-    _bppc_status_write("running", "Initialisierung", "Recovery wird gestartet...")
-    _bppc_log(f"Starte Recovery: docker_host={docker_host}, container={container_name}, "
-              f"data={data_path}, snapshot='{offsite_snapshot}'")
-    _BPPC_THREAD = threading.Thread(
-        target=_do_bppc_restore,
-        args=(docker_host, container_name, data_path, config_path,
-              home_path, sshconfig_path, offsite_snapshot),
-        daemon=True,
-    )
-    _BPPC_THREAD.start()
-    return True, "Recovery gestartet"
+offsite_restore.configure(
+    nas_ssh=_nas_ssh, read_options=read_options, box_snapshot_names=_box_snapshot_names,
+    offsite_key=OFFSITE_KEY, backup_active=_backup_active, log=log)
 
 
 class MQTTClient:
@@ -2139,56 +1938,80 @@ DASHBOARD_HTML = """\
     </div>
   </div>
 
-  <!-- Karte 5: PBS Container Recovery (LXC 901) -->
+  <!-- Karte 6: Offsite zurückholen -->
+  <div class="card" id="restore-card">
+    <div class="card-header">
+      <h2>Offsite zur&#252;ckholen</h2>
+      <button class="btn-icon" onclick="loadRestoreState(true)" title="Aktualisieren">&#8635;</button>
+    </div>
+    <div id="rs-block" style="display:none;padding:.6rem .75rem;background:#ffebee;color:#8e0000;border-radius:6px;font-size:.85rem;margin-bottom:.6rem"></div>
+    <p style="font-size:.85rem;color:#666;margin-bottom:.6rem">
+      Holt gesicherte Daten von der Storage Box zur&#252;ck &mdash; in eine <b>Nebenablage</b>
+      (&#228;ndert nichts am Bestand; zum Pr&#252;fen oder um einzelne Dateien zu holen) oder an den
+      <b>Originalort</b>: betroffene Dienste (BackupPC, PBS) werden gestoppt, vorher entsteht ein
+      Sicherungs-Snapshot, danach werden die Dienste gestartet und gepr&#252;ft. Zur&#252;ckrollen ist
+      jederzeit m&#246;glich. Bis eine Originalort-R&#252;ckholung vollst&#228;ndig ist, ist das Offsite-Backup gesperrt.
+    </p>
+    <div id="rs-new" style="padding:.75rem;background:#f9f9f9;border-radius:6px;display:grid;gap:.45rem;font-size:.88rem">
+      <div class="row"><span class="label">Stand</span>
+        <select id="rs-snap" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1">
+          <option value="">Aktueller Stand (live)</option>
+        </select>
+      </div>
+      <div><span class="label">Quellen</span><div id="rs-sources" style="margin-top:.25rem">Lade&#8230;</div></div>
+      <div class="row"><span class="label">Ziel</span>
+        <label style="margin-right:1rem"><input type="radio" name="rs-mode" value="side" checked> Nebenablage</label>
+        <label><input type="radio" name="rs-mode" value="orig"> Originalort</label>
+      </div>
+      <div class="actions"><button class="btn-secondary" onclick="restorePreview()">Vorschau</button></div>
+      <div id="rs-preview" style="display:none;font-size:.84rem"></div>
+    </div>
+    <div id="rs-run" style="display:none;margin-top:.75rem;padding:.75rem;background:#f0f8ff;border-radius:6px;font-size:.85rem">
+      <div style="font-weight:600" id="rs-run-title"></div>
+      <div style="color:#555;margin:.3rem 0" id="rs-run-progress"></div>
+      <pre id="rs-run-log" style="max-height:220px;overflow-y:auto;background:#fff;padding:.5rem;border-radius:4px;font-size:.76rem;margin-top:.4rem"></pre>
+      <div class="actions" style="margin-top:.5rem">
+        <button class="btn-danger btn-sm" id="rs-abort-btn" onclick="restoreAbort()">&#9632; Abbrechen</button>
+      </div>
+    </div>
+    <div id="rs-list" style="margin-top:.75rem;font-size:.84rem"></div>
+    <details style="margin-top:.5rem;font-size:.84rem" ontoggle="if (this.open) loadRestoreLogs()">
+      <summary style="cursor:pointer;color:#666">Protokolle</summary>
+      <div id="rs-logs" style="margin-top:.4rem"></div>
+      <pre id="rs-log-text" style="display:none;max-height:300px;overflow-y:auto;background:#fff;border:1px solid #eee;padding:.5rem;border-radius:4px;font-size:.76rem"></pre>
+    </details>
+  </div>
+
+  <!-- Karte 5: PBS-Server wiederherstellen (Container aus vzdump) -->
   <div class="card" id="pbs-lxc-card">
     <div class="card-header">
-      <h2>PBS Server wiederherstellen (LXC 901)</h2>
+      <h2>PBS-Server wiederherstellen</h2>
       <button class="btn-icon" onclick="loadPbsLxcDumps(true)" title="Aktualisieren">&#8635;</button>
     </div>
     <p style="font-size:.85rem;color:#666;margin-bottom:.75rem">
-      PBS-Container (LXC 901) inkl. Datastore von Hetzner wiederherstellen &mdash;
-      Schritte: vzdump laden &rarr; ZFS-Dataset &rarr; pct restore &rarr; PBS-Daten sync &rarr; start.
+      Legt den PBS-Container aus einer vzdump-Sicherung neu an, die auf dem ZFS-Host liegt.
+      Nach einem Totalverlust zuerst mit &bdquo;Offsite zur&#252;ckholen&ldquo; die vzdump-Ablage und den
+      Datastore an den Originalort holen. Nur auf eine freie VMID; l&#228;uft der urspr&#252;ngliche PBS
+      noch, wird der neue Container nicht gestartet (gleiche IP, gleicher Datastore).
     </p>
-
-    <div style="margin-bottom:.7rem">
-      <label style="font-size:.85rem;color:#aaa">Hetzner-Snapshot als Quelle (leer = aktueller Stand)</label>
-      <select id="pbs-lxc-snap-src" style="width:100%;padding:.4rem .6rem;background:#2a2a2a;color:#e0e0e0;border:1px solid #444;border-radius:4px;margin-top:.25rem">
-        <option value="">-- aktueller Stand --</option>
-      </select>
-    </div>
-
-    <!-- Schritt 1: vzdump auswählen -->
     <div id="pbs-lxc-dumps-container">
       <span style="color:#999;font-size:.88rem">Lade&#8230;</span>
     </div>
-
-    <!-- Schritt 2: Konfiguration + Starten -->
     <div id="pbs-lxc-form" style="display:none;margin-top:.75rem;padding:.75rem;background:#f9f9f9;border-radius:6px">
       <div style="font-size:.85rem;font-weight:600;margin-bottom:.5rem" id="pbs-lxc-selected-label"></div>
       <div style="display:grid;gap:.4rem">
-        <div class="row"><span class="label">PVE Node</span>
-          <input id="pbs-lxc-node" type="text" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1" placeholder="nas">
-        </div>
         <div class="row"><span class="label">Ziel-VMID</span>
-          <input id="pbs-lxc-vmid" type="number" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1" placeholder="901">
+          <input id="pbs-lxc-vmid" type="number" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1" placeholder="freie VMID">
         </div>
-        <div class="row"><span class="label">OS Storage</span>
+        <div class="row"><span class="label">Storage (Root-Disk)</span>
           <input id="pbs-lxc-os-storage" type="text" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1" placeholder="local-lvm">
-        </div>
-        <div class="row"><span class="label">Daten ZFS Dataset</span>
-          <input id="pbs-lxc-zfs-dataset" type="text" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1" placeholder="ZPool/PBS-recovered">
-        </div>
-        <div class="row"><span class="label">Hetzner PBS Pfad</span>
-          <input id="pbs-lxc-hetzner-pbs" type="text" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1" placeholder="ZPool/PBS">
         </div>
       </div>
       <div class="actions" style="margin-top:.6rem">
-        <button class="btn-success" onclick="startPbsLxcRestore()">&#9654; Recovery starten</button>
+        <button class="btn-success" onclick="startPbsLxcRestore()">&#9654; Wiederherstellen</button>
         <button class="btn-secondary" onclick="closePbsLxcForm()">&#10005; Abbrechen</button>
       </div>
     </div>
-
-    <!-- Status / Fortschritt -->
     <div id="pbs-lxc-status" style="display:none;margin-top:.75rem;padding:.75rem;background:#f0f8ff;border-radius:6px;font-size:.85rem">
       <div style="font-weight:600" id="pbs-lxc-status-title"></div>
       <div style="color:#555;margin:.3rem 0" id="pbs-lxc-status-msg"></div>
@@ -2196,63 +2019,6 @@ DASHBOARD_HTML = """\
       <div class="actions" style="margin-top:.5rem">
         <button class="btn-secondary btn-sm" onclick="loadPbsLxcStatus(true)">&#8635; Status aktualisieren</button>
         <button class="btn-primary btn-sm" onclick="resetPbsLxcStatus()" id="pbs-lxc-reset-btn" style="display:none">&#10006; Zur&#252;cksetzen</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Karte 6: BackupPC wiederherstellen -->
-  <div class="card" id="backuppc-restore-card">
-    <div class="card-header">
-      <h2>BackupPC wiederherstellen</h2>
-      <button class="btn-icon" onclick="loadBppcStatus(true)" title="Aktualisieren">&#8635;</button>
-    </div>
-    <p style="font-size:.85rem;color:#666;margin-bottom:.75rem">
-      BackupPC-Docker inkl. Daten von Hetzner wiederherstellen &mdash;
-      Schritte: Container stoppen &rarr; Daten sync (4 Pfade) &rarr; Container starten &rarr; Smoke-Test.
-    </p>
-
-    <!-- Hetzner-Snapshot auswählen -->
-    <div style="display:flex;align-items:center;gap:.5rem;margin:.35rem 0;font-size:.9rem">
-      <span class="label">Quelle (Hetzner)</span>
-      <select id="bppc-snapshot" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1">
-        <option value="">Aktueller Stand (live)</option>
-      </select>
-    </div>
-
-    <!-- Konfigurationsfelder -->
-    <div id="bppc-form-fields" style="margin-top:.6rem;padding:.75rem;background:#f9f9f9;border-radius:6px;display:grid;gap:.4rem">
-      <div class="row"><span class="label">Docker-Host</span>
-        <input id="bppc-docker-host" type="text" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1" placeholder="z. B. 192.0.2.10">
-      </div>
-      <div class="row"><span class="label">Container-Name</span>
-        <input id="bppc-container-name" type="text" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1" placeholder="backuppc">
-      </div>
-      <div class="row"><span class="label">Daten-Pfad</span>
-        <input id="bppc-data-path" type="text" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1" placeholder="/ZPool/BackupPC">
-      </div>
-      <div class="row"><span class="label">Config-Pfad</span>
-        <input id="bppc-config-path" type="text" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1" placeholder="/ZPool/Docker/backuppc/config">
-      </div>
-      <div class="row"><span class="label">Home-Pfad</span>
-        <input id="bppc-home-path" type="text" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1" placeholder="/ZPool/Docker/backuppc/home">
-      </div>
-      <div class="row"><span class="label">SSH-Config-Pfad</span>
-        <input id="bppc-sshconfig-path" type="text" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1" placeholder="/ZPool/Docker/backuppc/ssh_config">
-      </div>
-    </div>
-
-    <div class="actions" style="margin-top:.75rem">
-      <button class="btn-success" onclick="startBppcRestore()">&#9654; Recovery starten</button>
-    </div>
-
-    <!-- Status / Fortschritt -->
-    <div id="bppc-status" style="display:none;margin-top:.75rem;padding:.75rem;background:#f0f8ff;border-radius:6px;font-size:.85rem">
-      <div style="font-weight:600" id="bppc-status-title"></div>
-      <div style="color:#555;margin:.3rem 0" id="bppc-status-msg"></div>
-      <pre id="bppc-log" style="max-height:200px;overflow-y:auto;background:#fff;padding:.5rem;border-radius:4px;font-size:.78rem;margin-top:.4rem"></pre>
-      <div class="actions" style="margin-top:.5rem">
-        <button class="btn-secondary btn-sm" onclick="loadBppcStatus(true)">&#8635; Status aktualisieren</button>
-        <button class="btn-primary btn-sm" onclick="resetBppcStatus()" id="bppc-reset-btn" style="display:none">&#10006; Zur&#252;cksetzen</button>
       </div>
     </div>
   </div>
@@ -2422,16 +2188,20 @@ async function loadOffsiteInfo(showFeedback) {
         tbl.appendChild(tr);
       });
     }
-    // PBS-LXC Snapshot-Quelle befuellen
-    const pbsSnapSel = document.getElementById('pbs-lxc-snap-src');
-    if (pbsSnapSel && d.snapshots && d.snapshots.length) {
-      while (pbsSnapSel.options.length > 1) pbsSnapSel.remove(1);
+    // Stand-Auswahl fuer "Offsite zurueckholen" befuellen (Wert = Snapshot-Name
+    // auf der Storage Box, Anzeige = Beschreibung + Datum)
+    const rsSnapSel = document.getElementById('rs-snap');
+    if (rsSnapSel && d.snapshots && d.snapshots.length) {
+      const keep = rsSnapSel.value;
+      while (rsSnapSel.options.length > 1) rsSnapSel.remove(1);
       d.snapshots.forEach(function(s) {
+        if (!s.name) return;
         const opt = document.createElement('option');
-        opt.value = s.name || s.description || '';
-        opt.textContent = (s.name || s.description || '') + (s.created ? ' (' + s.created.slice(0,10) + ')' : '');
-        pbsSnapSel.appendChild(opt);
+        opt.value = s.name;
+        opt.textContent = (s.description || s.name) + (s.created ? ' (' + s.created.slice(0, 10) + ')' : '');
+        rsSnapSel.appendChild(opt);
       });
+      rsSnapSel.value = keep;
     }
     if (showFeedback) showMsg('Aktualisiert', 1500);
   } catch(e) { console.error('loadOffsiteInfo:', e); }
@@ -2451,56 +2221,62 @@ function openRecoveryUI() {
   if (url) window.open(url, '_blank');
 }
 
-// \u2500\u2500 PBS LXC Container Recovery \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+// ── PBS-Server wiederherstellen (Container aus vzdump) ──────────────────────
 let _pbsLxcSelected = null;
 let _pbsLxcPollTimer = null;
+
+function esc(t) {
+  return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+
+async function rsPost(path, body) {
+  try {
+    const resp = await fetch(base + path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
+    return await resp.json();
+  } catch (e) {
+    return {ok: false, message: e.message};
+  }
+}
 
 async function loadPbsLxcDumps(force) {
   const container = document.getElementById('pbs-lxc-dumps-container');
   container.innerHTML = '<span style="color:#999;font-size:.88rem">Lade&#8230;</span>';
   try {
-    const url = base + '/api/recovery/pbs_lxc/dumps' + (force ? '?force=1' : '');
-    const resp = await fetch(url);
-    const d = await resp.json();
-    if (d.error) { container.innerHTML = `<span style="color:red">${d.error}</span>`; return; }
+    const d = await fetch(base + '/api/recovery/pbs_lxc/dumps').then(r => r.json());
+    if (d.error) { container.innerHTML = `<span style="color:#c62828">${esc(d.error)}</span>`; return; }
     const dumps = d.dumps || [];
-    if (!dumps.length) { container.innerHTML = '<span style="color:#999;font-size:.88rem">Keine vzdump-Dateien gefunden.</span>'; return; }
+    if (!dumps.length) { container.innerHTML = '<span style="color:#999;font-size:.88rem">Keine vzdump-Dateien in der Ablage.</span>'; return; }
     let html = '<table style="width:100%;border-collapse:collapse;font-size:.83rem">';
-    html += '<tr style="background:#f5f5f5"><th style="text-align:left;padding:.3rem .4rem">Datei</th><th style="text-align:right;padding:.3rem .4rem">Gr&#246;&#223;e</th><th style="text-align:right;padding:.3rem .4rem">Datum</th><th></th></tr>';
-    for (const d of dumps) {
+    html += '<tr style="background:#f5f5f5"><th style="text-align:left;padding:.3rem .4rem">Datei</th><th style="text-align:right;padding:.3rem .4rem">VMID</th><th style="text-align:right;padding:.3rem .4rem">Gr&#246;&#223;e</th><th style="text-align:right;padding:.3rem .4rem">Datum</th><th></th></tr>';
+    dumps.forEach((x, i) => {
       html += `<tr style="border-top:1px solid #eee">
-        <td style="padding:.3rem .4rem;font-family:monospace">${d.filename}</td>
-        <td style="text-align:right;padding:.3rem .4rem">${d.size_gb} GB</td>
-        <td style="text-align:right;padding:.3rem .4rem">${d.date_str}</td>
-        <td style="padding:.3rem .4rem"><button class="btn-secondary" style="padding:.2rem .5rem;font-size:.8rem" onclick='selectPbsLxcDump(${JSON.stringify(d)})'>Ausw&#228;hlen</button></td>
+        <td style="padding:.3rem .4rem;font-family:monospace">${esc(x.filename)}</td>
+        <td style="text-align:right;padding:.3rem .4rem">${esc(x.vmid)}</td>
+        <td style="text-align:right;padding:.3rem .4rem">${esc(x.size_gb)} GB</td>
+        <td style="text-align:right;padding:.3rem .4rem">${esc(x.date_str)}</td>
+        <td style="padding:.3rem .4rem"><button class="btn-secondary" style="padding:.2rem .5rem;font-size:.8rem" onclick="selectPbsLxcDump(${i})">Ausw&#228;hlen</button></td>
       </tr>`;
-    }
+    });
     html += '</table>';
     container.innerHTML = html;
-    // Auch Restore-Status laden
+    container._dumps = dumps;
     loadPbsLxcStatus(false);
-  } catch(e) {
-    container.innerHTML = `<span style="color:red">Fehler: ${e.message}</span>`;
+  } catch (e) {
+    container.innerHTML = `<span style="color:#c62828">Fehler: ${esc(e.message)}</span>`;
   }
 }
 
-function selectPbsLxcDump(dump) {
+function selectPbsLxcDump(i) {
+  const dumps = document.getElementById('pbs-lxc-dumps-container')._dumps || [];
+  const dump = dumps[i];
+  if (!dump) return;
   _pbsLxcSelected = dump;
-  const form = document.getElementById('pbs-lxc-form');
-  const label = document.getElementById('pbs-lxc-selected-label');
-  label.textContent = `Ausgew\u00e4hlt: ${dump.filename} (${dump.size_gb} GB, ${dump.date_str})`;
-  // Vorbelegen mit Config-Werten / letzten Werten
-  const nodeEl = document.getElementById('pbs-lxc-node');
-  const vmidEl = document.getElementById('pbs-lxc-vmid');
+  document.getElementById('pbs-lxc-selected-label').textContent =
+    'Ausgewählt: ' + dump.filename + ' (' + dump.size_gb + ' GB, ' + dump.date_str + ')';
   const storEl = document.getElementById('pbs-lxc-os-storage');
-  const zfsEl  = document.getElementById('pbs-lxc-zfs-dataset');
-  const pbsEl  = document.getElementById('pbs-lxc-hetzner-pbs');
-  if (!nodeEl.value) nodeEl.value = _pbsLxcLastValues.node || 'nas';
-  if (!vmidEl.value) vmidEl.value = _pbsLxcLastValues.vmid || '901';
-  if (!storEl.value) storEl.value = _pbsLxcLastValues.storage || 'local-lvm';
-  if (!zfsEl.value)  zfsEl.value  = _pbsLxcLastValues.dataset || 'ZPool/PBS-recovered';
-  if (!pbsEl.value)  pbsEl.value  = _pbsLxcLastValues.pbsPath || 'ZPool/PBS';
-  form.style.display = '';
+  if (!storEl.value) storEl.value = (window._opts && window._opts.pbs_lxc_os_storage) || 'local-lvm';
+  document.getElementById('pbs-lxc-vmid').value = '';
+  document.getElementById('pbs-lxc-form').style.display = '';
 }
 
 function closePbsLxcForm() {
@@ -2508,83 +2284,41 @@ function closePbsLxcForm() {
   document.getElementById('pbs-lxc-form').style.display = 'none';
 }
 
-let _pbsLxcLastValues = {};
-
 async function startPbsLxcRestore() {
   if (!_pbsLxcSelected) return;
-  const node    = document.getElementById('pbs-lxc-node').value.trim();
-  const vmid    = document.getElementById('pbs-lxc-vmid').value.trim();
+  const vmid = document.getElementById('pbs-lxc-vmid').value.trim();
   const storage = document.getElementById('pbs-lxc-os-storage').value.trim();
-  const dataset = document.getElementById('pbs-lxc-zfs-dataset').value.trim();
-  const pbsPath = document.getElementById('pbs-lxc-hetzner-pbs').value.trim();
-  if (!node || !vmid || !storage || !dataset) { showMsg('Bitte alle Felder ausf\u00fcllen'); return; }
-  if (!confirm('PBS-Container als VMID ' + vmid + ' auf ' + node + ' wiederherstellen?\\n\\nDie VMID darf im Cluster nicht vergeben sein (wird gepr\u00fcft).')) return;
-  // Letzte Werte merken
-  _pbsLxcLastValues = { node, vmid, storage, dataset, pbsPath };
-  try {
-    localStorage.setItem('pbsLxcLastValues', JSON.stringify(_pbsLxcLastValues));
-  } catch(e) {}
+  if (!vmid || !storage) { showMsg('Bitte VMID und Storage angeben'); return; }
+  if (!confirm('PBS-Container aus ' + _pbsLxcSelected.filename + ' als VMID ' + vmid + ' anlegen? Die VMID muss frei sein (wird geprüft).')) return;
+  const file = _pbsLxcSelected.filename;
   closePbsLxcForm();
-  showMsg('Recovery wird gestartet\u2026');
-  try {
-    const resp = await fetch(base + '/api/recovery/pbs_lxc/start', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        vzdump_file: _pbsLxcSelected.filename,
-        pve_node: node, target_vmid: parseInt(vmid),
-        os_storage: storage, data_zfs_dataset: dataset,
-        offsite_pbs_path: pbsPath,
-        offsite_snapshot: (document.getElementById('pbs-lxc-snap-src') || {}).value || '',
-      }),
-    });
-    const d = await resp.json();
-    if (!d.ok) { showMsg('Fehler: ' + d.message, 5000); return; }
-    showMsg('Recovery gestartet!');
-    loadPbsLxcStatus(true);
-    _startPbsLxcPoll();
-  } catch(e) {
-    showMsg('Fehler: ' + e.message, 5000);
-  }
+  const d = await rsPost('/api/recovery/pbs_lxc/start', {vzdump_file: file, target_vmid: parseInt(vmid, 10), os_storage: storage});
+  if (!d.ok) { showMsg('Fehler: ' + d.message, 8000); return; }
+  showMsg(d.message);
+  loadPbsLxcStatus(true);
+  _startPbsLxcPoll();
 }
 
 async function loadPbsLxcStatus(force) {
   try {
-    const resp = await fetch(base + '/api/recovery/pbs_lxc/status');
-    const d = await resp.json();
+    const d = await fetch(base + '/api/recovery/pbs_lxc/status').then(r => r.json());
     const statusEl = document.getElementById('pbs-lxc-status');
-    const titleEl  = document.getElementById('pbs-lxc-status-title');
-    const msgEl    = document.getElementById('pbs-lxc-status-msg');
-    const logEl    = document.getElementById('pbs-lxc-log');
-    const resetBtn = document.getElementById('pbs-lxc-reset-btn');
     if (d.status === 'idle') { statusEl.style.display = 'none'; return; }
     statusEl.style.display = '';
-    const icons = {running: '\u23f3', done: '\u2705', error: '\u274c'};
-    titleEl.textContent = (icons[d.status] || '') + ' ' + (d.step || d.status);
-    if (d.error) {
-      msgEl.innerHTML = `<span style="color:red">${d.error}</span>`;
-    } else {
-      msgEl.textContent = d.msg || '';
-    }
-    if (d.log_tail) {
-      logEl.textContent = d.log_tail;
-      logEl.scrollTop = logEl.scrollHeight;
-    }
-    resetBtn.style.display = (d.status !== 'running') ? '' : 'none';
-    if (d.status === 'running') {
-      _startPbsLxcPoll();
-    } else {
-      _stopPbsLxcPoll();
-    }
-  } catch(e) { /* ignore */ }
+    const icons = {running: '⏳', done: '✅', error: '❌'};
+    document.getElementById('pbs-lxc-status-title').textContent = (icons[d.status] || '') + ' ' + (d.step || d.status);
+    const msgEl = document.getElementById('pbs-lxc-status-msg');
+    if (d.error) msgEl.innerHTML = `<span style="color:#c62828">${esc(d.error)}</span>`;
+    else msgEl.textContent = d.msg || '';
+    const logEl = document.getElementById('pbs-lxc-log');
+    if (d.log_tail) { logEl.textContent = d.log_tail; logEl.scrollTop = logEl.scrollHeight; }
+    document.getElementById('pbs-lxc-reset-btn').style.display = (d.status !== 'running') ? '' : 'none';
+    if (d.status === 'running') _startPbsLxcPoll(); else _stopPbsLxcPoll();
+  } catch (e) { /* ignore */ }
 }
 
 function resetPbsLxcStatus() {
-  fetch(base + '/api/recovery/pbs_lxc/start', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({_reset: true}),
-  }).catch(() => {});
+  rsPost('/api/recovery/pbs_lxc/reset', {});
   document.getElementById('pbs-lxc-status').style.display = 'none';
 }
 
@@ -2596,127 +2330,198 @@ function _stopPbsLxcPoll() {
   if (_pbsLxcPollTimer) { clearInterval(_pbsLxcPollTimer); _pbsLxcPollTimer = null; }
 }
 
-// Beim Laden: letzte Werte aus localStorage, dumps laden
-try {
-  const saved = localStorage.getItem('pbsLxcLastValues');
-  if (saved) _pbsLxcLastValues = JSON.parse(saved);
-} catch(e) {}
-loadPbsLxcDumps(false);
+// ── Offsite zurückholen ─────────────────────────────────────────────────────
+let _rsState = null;
+let _rsPreview = null;
+let _rsTimer = null;
 
-// \u2500\u2500 BackupPC Docker Restore \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-let _bppcPollTimer = null;
-
-async function loadBppcOptions() {
-  try {
-    const opts = await fetch(base + '/api/options').then(r => r.json());
-    const f = (id, key, def) => {
-      const el = document.getElementById(id);
-      if (el && !el.value) el.value = opts[key] || def;
-    };
-    f('bppc-docker-host',    'backuppc_docker_host',    '');
-    f('bppc-container-name', 'backuppc_container_name', 'backuppc');
-    f('bppc-data-path',      'backuppc_data_path',      '/ZPool/BackupPC');
-    f('bppc-config-path',    'backuppc_config_path',    '/ZPool/Docker/backuppc/config');
-    f('bppc-home-path',      'backuppc_home_path',      '/ZPool/Docker/backuppc/home');
-    f('bppc-sshconfig-path', 'backuppc_sshconfig_path', '/ZPool/Docker/backuppc/ssh_config');
-  } catch(e) { console.error('loadBppcOptions:', e); }
-  // Snapshots in Select bef\u00fcllen
-  try {
-    const d = await fetch(base + '/api/offsite_info').then(r => r.json());
-    const sel = document.getElementById('bppc-snapshot');
-    if (sel && d.snapshots && d.snapshots.length) {
-      d.snapshots.forEach(function(s) {
-        const opt = document.createElement('option');
-        opt.value = s.name || s.description || '';
-        const created = s.created
-          ? new Date(s.created).toLocaleString('de-DE', {day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit'})
-          : '';
-        opt.textContent = (s.description || s.name || opt.value) + (created ? '  (' + created + ')' : '');
-        sel.appendChild(opt);
-      });
-    }
-  } catch(e) { console.error('loadBppcOptions/snapshots:', e); }
+function rsIdDate(id) {
+  const s = String(id || '');
+  if (s.length < 13 || s[8] !== '-') return s;
+  return s.slice(6, 8) + '.' + s.slice(4, 6) + '.' + s.slice(0, 4) + ' ' + s.slice(9, 11) + ':' + s.slice(11, 13);
 }
 
-async function startBppcRestore() {
-  const docker_host    = document.getElementById('bppc-docker-host').value.trim();
-  const container_name = document.getElementById('bppc-container-name').value.trim();
-  const data_path      = document.getElementById('bppc-data-path').value.trim();
-  const config_path    = document.getElementById('bppc-config-path').value.trim();
-  const home_path      = document.getElementById('bppc-home-path').value.trim();
-  const sshconfig_path = document.getElementById('bppc-sshconfig-path').value.trim();
-  const offsite_snapshot = document.getElementById('bppc-snapshot').value;
-  if (!container_name || !data_path) { showMsg('Bitte Container-Name und Daten-Pfad angeben'); return; }
-  if (!confirm('BackupPC-Recovery jetzt starten?\\n\\nContainer wird gestoppt, Daten von Hetzner synchronisiert.')) return;
-  showMsg('Recovery wird gestartet\u2026');
+async function loadRestoreSources() {
+  const el = document.getElementById('rs-sources');
   try {
-    const resp = await fetch(base + '/api/backuppc_restore/start', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ docker_host, container_name, data_path, config_path,
-                             home_path, sshconfig_path, offsite_snapshot }),
-    });
-    const d = await resp.json();
-    if (!d.ok) { showMsg('Fehler: ' + d.message, 5000); return; }
-    showMsg('Recovery gestartet!');
-    loadBppcStatus(true);
-    _startBppcPoll();
-  } catch(e) {
-    showMsg('Fehler: ' + e.message, 5000);
+    const d = await fetch(base + '/api/restore/sources').then(r => r.json());
+    const src = d.sources || [];
+    if (!src.length) { el.textContent = 'Keine Quellen konfiguriert'; return; }
+    el.innerHTML = src.map(s => `<label style="display:block;margin:.1rem 0"><input type="checkbox" class="rs-src" value="${esc(s.dest)}"> <code>${esc(s.dest)}</code></label>`).join('');
+  } catch (e) { el.textContent = 'Fehler: ' + e.message; }
+}
+
+async function restorePreview() {
+  const dests = Array.from(document.querySelectorAll('.rs-src:checked')).map(e => e.value);
+  const mode = (document.querySelector('input[name=rs-mode]:checked') || {}).value || 'side';
+  const snapshot = document.getElementById('rs-snap').value;
+  if (!dests.length) { showMsg('Bitte mindestens eine Quelle wählen'); return; }
+  const box = document.getElementById('rs-preview');
+  box.style.display = '';
+  box.textContent = 'Prüfe den Bestand auf dem ZFS-Host …';
+  _rsPreview = null;
+  const d = await rsPost('/api/restore/preview', {sources: dests, snapshot: snapshot, mode: mode});
+  if (!d.ok) { box.innerHTML = `<span style="color:#c62828">${esc(d.message)}</span>`; return; }
+  _rsPreview = {dests: dests, snapshot: snapshot, mode: mode};
+  const where = mode === 'side' ? 'Nebenablage' : 'Originalort';
+  let h = `<table style="width:100%;border-collapse:collapse;margin:.3rem 0"><tr style="background:#f0f0f0"><th style="text-align:left;padding:.25rem .4rem">Quelle</th><th style="text-align:left;padding:.25rem .4rem">${where}</th><th style="text-align:left;padding:.25rem .4rem">Dienst</th><th style="text-align:right;padding:.25rem .4rem">Größe</th></tr>`;
+  for (const r of d.rows) {
+    h += `<tr style="border-top:1px solid #eee"><td style="padding:.25rem .4rem"><code>${esc(r.dest)}</code></td>`
+       + `<td style="padding:.25rem .4rem"><code>${esc(mode === 'side' ? r.side : r.target)}</code></td>`
+       + `<td style="padding:.25rem .4rem">${esc(mode === 'orig' && r.service ? r.service + ' wird gestoppt' : (r.service || '–'))}</td>`
+       + `<td style="text-align:right;padding:.25rem .4rem">${r.size_gb != null ? esc(r.size_gb) + ' GB' : '?'}</td></tr>`;
+  }
+  h += '</table>';
+  if (d.notes && d.notes.length) h += '<ul style="margin:.3rem 0 .3rem 1.2rem;color:#666">' + d.notes.map(n => `<li>${esc(n)}</li>`).join('') + '</ul>';
+  if (d.problems && d.problems.length) {
+    h += '<div style="color:#c62828"><b>Kann nicht starten:</b><ul style="margin-left:1.2rem">' + d.problems.map(n => `<li>${esc(n)}</li>`).join('') + '</ul></div>';
+  } else if (mode === 'orig') {
+    h += `<div style="margin-top:.4rem;padding:.5rem;background:#fff3f3;border-radius:4px">Überschreibt den Originalort mit dem gewählten Stand der Storage Box (genauer Spiegel: neuere Dateien dort werden entfernt). Vorher entsteht ein Sicherungs-Snapshot. Zum Bestätigen <b>ÜBERSCHREIBEN</b> eingeben:<br>`
+       + `<input id="rs-confirm" type="text" autocomplete="off" style="margin-top:.3rem;border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem"> `
+       + `<button class="btn-danger" onclick="restoreStart()">Zurückholen</button></div>`;
+  } else {
+    h += '<div class="actions" style="margin-top:.4rem"><button class="btn-success" onclick="restoreStart()">&#9654; In Nebenablage zurückholen</button></div>';
+  }
+  box.innerHTML = h;
+}
+
+async function restoreStart() {
+  if (!_rsPreview) return;
+  const action = _rsPreview.mode === 'orig' ? 'box-orig' : 'box-side';
+  const word = (document.getElementById('rs-confirm') || {}).value || '';
+  if (action === 'box-side' && !confirm('In die Nebenablage zurückholen? Der Bestand bleibt unverändert.')) return;
+  const d = await rsPost('/api/restore/start', {action: action, sources: _rsPreview.dests, snapshot: _rsPreview.snapshot, confirm: word});
+  showMsg(d.message || 'Fehler', d.ok ? 4000 : 9000);
+  if (d.ok) {
+    document.getElementById('rs-preview').style.display = 'none';
+    _rsPreview = null;
+    loadRestoreState(true);
   }
 }
 
-async function loadBppcStatus(force) {
+async function restoreAction(action, id) {
+  const st = _rsState || {};
+  const label = (st.labels || {})[action] || action;
+  const need = (st.confirm || {})[action];
+  let word = '';
+  if (need) {
+    word = prompt(`${label} – Rückholung vom ${rsIdDate(id)}. Zum Bestätigen ${need} eingeben:`);
+    if (word === null) return;
+  } else if (!confirm(`${label} – Rückholung vom ${rsIdDate(id)} starten?`)) {
+    return;
+  }
+  const d = await rsPost('/api/restore/start', {action: action, id: id, confirm: word});
+  showMsg(d.message || 'Fehler', d.ok ? 4000 : 9000);
+  loadRestoreState(true);
+}
+
+async function restoreUnblock(id) {
+  const word = prompt(`Backup-Sperre der Rückholung vom ${rsIdDate(id)} aufheben? Danach spiegelt das nächste Offsite-Backup den jetzigen Stand zur Storage Box. Zum Bestätigen FREIGEBEN eingeben:`);
+  if (word === null) return;
+  const d = await rsPost('/api/restore/unblock', {id: id, confirm: word});
+  showMsg(d.message || 'Fehler', d.ok ? 4000 : 9000);
+  loadRestoreState(true);
+}
+
+async function restoreAbort() {
+  if (!confirm('Laufende Rückholung abbrechen? Bei einer Rückholung an den Originalort bleiben die Dienste gestoppt und die Backup-Sperre bestehen; danach fortsetzen oder zurückrollen.')) return;
+  const d = await rsPost('/api/restore/abort', {});
+  showMsg(d.message || 'Fehler', d.ok ? 4000 : 9000);
+  loadRestoreState(true);
+}
+
+function rsButton(cls, text, onclick) {
+  return `<button class="${cls} btn-sm" style="margin:.15rem .25rem .15rem 0" onclick="${onclick}">${text}</button>`;
+}
+
+async function loadRestoreState(force) {
+  let d;
   try {
-    const resp = await fetch(base + '/api/backuppc_restore/status');
-    const d = await resp.json();
-    const statusEl = document.getElementById('bppc-status');
-    const titleEl  = document.getElementById('bppc-status-title');
-    const msgEl    = document.getElementById('bppc-status-msg');
-    const logEl    = document.getElementById('bppc-log');
-    const resetBtn = document.getElementById('bppc-reset-btn');
-    if (d.status === 'idle') { if (statusEl) statusEl.style.display = 'none'; return; }
-    statusEl.style.display = '';
-    const icons = {running: '\u23f3', done: '\u2705', error: '\u274c'};
-    titleEl.textContent = (icons[d.status] || '') + ' ' + (d.step || d.status);
-    if (d.error) {
-      msgEl.innerHTML = '<span style="color:red">' + d.error + '</span>';
-    } else {
-      msgEl.textContent = d.msg || '';
+    d = await fetch(base + '/api/restore/state' + (force ? '?force=1' : '')).then(r => r.json());
+  } catch (e) { return; }
+  _rsState = d;
+  const list = document.getElementById('rs-list');
+  const blk = document.getElementById('rs-block');
+  const run = document.getElementById('rs-run');
+  if (!d.reachable) { list.textContent = 'ZFS-Host nicht erreichbar.'; return; }
+  if (d.block) {
+    blk.style.display = '';
+    blk.innerHTML = `<b>Offsite-Backup gesperrt:</b> die Rückholung vom ${esc(rsIdDate(d.block.split(' ')[0]))} an den Originalort ist nicht vollständig. Fortsetzen oder zurückrollen.`;
+  } else {
+    blk.style.display = 'none';
+  }
+  if (d.run) {
+    run.style.display = '';
+    let t = (d.running ? '⏳ ' : '') + (d.run.label || 'Rückholung') + ' – ' + rsIdDate(d.run.id);
+    if (d.class === 'stalled') t += ` – seit ${Math.round((d.run.age || 0) / 60)} min keine Ausgabe`;
+    document.getElementById('rs-run-title').textContent = t;
+    document.getElementById('rs-run-progress').textContent = d.run.progress || '';
+    const lg = document.getElementById('rs-run-log');
+    lg.textContent = d.run.log_tail || '';
+    lg.scrollTop = lg.scrollHeight;
+    document.getElementById('rs-abort-btn').style.display = d.running ? '' : 'none';
+  } else {
+    run.style.display = 'none';
+  }
+  document.getElementById('rs-new').style.display = (d.running || d.backup_running) ? 'none' : 'grid';
+  if (d.running) { if (!_rsTimer) _rsTimer = setInterval(() => loadRestoreState(false), 10000); }
+  else if (_rsTimer) { clearInterval(_rsTimer); _rsTimer = null; }
+
+  const rs = d.restores || [];
+  if (!rs.length) { list.innerHTML = d.backup_running ? '<span style="color:#999">Offsite-Backup läuft – Rückholung erst danach.</span>' : ''; return; }
+  let h = '<div style="font-weight:600;color:#555;margin-bottom:.3rem">Bisherige Rückholungen</div>';
+  for (const r of rs) {
+    const last = r.last || null;
+    const okTxt = last ? (String(last.rc) === '0' ? '<span class="badge badge-ok">ok</span>' : '<span class="badge badge-failed">rc ' + esc(last.rc) + '</span>') : '<span class="badge badge-unbekannt">–</span>';
+    let btns = '';
+    if (!d.running && !d.backup_running) {
+      if (last && String(last.rc) !== '0' && last.action !== 'cleanup')
+        btns += rsButton('btn-primary', 'Fortsetzen', `restoreAction('${esc(last.action)}','${esc(r.id)}')`);
+      if (r.side_complete && r.side_exists)
+        btns += rsButton('btn-danger', 'Umschalten', `restoreAction('side-orig','${esc(r.id)}')`);
+      if (r.snapshots && r.snapshots.length)
+        btns += rsButton('btn-secondary', 'Zurückrollen', `restoreAction('undo','${esc(r.id)}')`);
+      if (r.blocked)
+        btns += rsButton('btn-secondary', 'Sperre aufheben', `restoreUnblock('${esc(r.id)}')`);
+      else
+        btns += rsButton('btn-secondary', 'Aufräumen', `restoreAction('cleanup','${esc(r.id)}')`);
     }
-    if (d.log_tail) {
-      logEl.textContent = d.log_tail;
-      logEl.scrollTop = logEl.scrollHeight;
-    }
-    resetBtn.style.display = (d.status !== 'running') ? '' : 'none';
-    if (d.status === 'running') {
-      _startBppcPoll();
-    } else {
-      _stopBppcPoll();
-    }
-  } catch(e) { /* ignore */ }
+    const extra = [];
+    if (r.side_exists) extra.push('Nebenablage ' + (r.side_used / 1024 ** 3).toFixed(1) + ' GB' + (r.side_complete ? '' : ' (unvollständig)'));
+    if (r.snapshots && r.snapshots.length) extra.push(r.snapshots.length + ' Sicherungs-Snapshot(s)');
+    if (r.blocked) extra.push('<b style="color:#c62828">sperrt das Backup</b>');
+    h += `<div style="border-top:1px solid #eee;padding:.4rem 0">`
+       + `<div><b>${esc(rsIdDate(r.id))}</b> · Stand ${esc(r.snapshot || 'live')} · ${okTxt} ${last ? esc((d.labels || {})[last.action] || last.action) : ''}</div>`
+       + `<div style="color:#666">${(r.items || []).map(i => '<code>' + esc(i.dest) + '</code>').join(', ')}</div>`
+       + (last && last.msg ? `<div style="color:#666">${esc(last.msg)}</div>` : '')
+       + (extra.length ? `<div style="color:#666">${extra.join(' · ')}</div>` : '')
+       + `<div>${btns}</div></div>`;
+  }
+  list.innerHTML = h;
 }
 
-async function resetBppcStatus() {
+async function loadRestoreLogs() {
+  const el = document.getElementById('rs-logs');
   try {
-    await fetch(base + '/api/backuppc_restore/reset', { method: 'POST' });
-  } catch(e) {}
-  const statusEl = document.getElementById('bppc-status');
-  if (statusEl) statusEl.style.display = 'none';
-  _stopBppcPoll();
+    const d = await fetch(base + '/api/restore/logs').then(r => r.json());
+    const names = d.logs || [];
+    if (!names.length) { el.textContent = 'Noch keine Protokolle.'; return; }
+    el.innerHTML = names.slice(0, 15).map(n => `<div><a href="#" onclick="showRestoreLog('${esc(n)}');return false">${esc(n)}</a></div>`).join('');
+  } catch (e) { el.textContent = 'Fehler: ' + e.message; }
 }
 
-function _startBppcPoll() {
-  if (_bppcPollTimer) return;
-  _bppcPollTimer = setInterval(() => loadBppcStatus(false), 10000);
-}
-function _stopBppcPoll() {
-  if (_bppcPollTimer) { clearInterval(_bppcPollTimer); _bppcPollTimer = null; }
+async function showRestoreLog(name) {
+  const pre = document.getElementById('rs-log-text');
+  const d = await fetch(base + '/api/restore/log?name=' + encodeURIComponent(name)).then(r => r.json());
+  pre.style.display = '';
+  pre.textContent = d.text || d.error || '';
+  pre.scrollTop = pre.scrollHeight;
 }
 
-
-loadBppcOptions();
-loadBppcStatus(false);
+fetch(base + '/api/options').then(r => r.json()).then(o => { window._opts = o; }).catch(() => {});
+loadPbsLxcDumps(false);
+loadRestoreSources();
+loadRestoreState(false);
 loadStatus(); loadLog(); loadOffsiteInfo();
 setInterval(loadStatus, 15000);
 setInterval(() => loadLog(false), 30000);
@@ -2733,9 +2538,9 @@ _API_ROUTES = (
     "/api/backup/abort", "/api/backup", "/api/offsite_info",
     "/api/recovery/pbs/snapshots", "/api/recovery/pbs/restore", "/api/recovery/pbs/task",
     "/api/recovery/pbs_lxc/dumps", "/api/recovery/pbs_lxc/status",
-    "/api/recovery/pbs_lxc/start",
-    "/api/backuppc_restore/status", "/api/backuppc_restore/log",
-    "/api/backuppc_restore/start", "/api/backuppc_restore/reset",
+    "/api/recovery/pbs_lxc/start", "/api/recovery/pbs_lxc/reset",
+    "/api/restore/state", "/api/restore/sources", "/api/restore/logs", "/api/restore/log",
+    "/api/restore/preview", "/api/restore/start", "/api/restore/abort", "/api/restore/unblock",
 )
 
 
@@ -2803,16 +2608,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"dumps": data})
         elif path == "/api/recovery/pbs_lxc/status":
             self._json(get_pbs_lxc_restore_status())
-        elif path == "/api/backuppc_restore/status":
-            self._json(get_bppc_restore_status())
-        elif path == "/api/backuppc_restore/log":
-            try:
-                with open(BPPC_LOG_FILE) as f:
-                    # bounded tail statt Vollladung: siehe read_log()
-                    lines = list(deque(f, maxlen=100))
-                self._json({"lines": lines})
-            except Exception:
-                self._json({"lines": []})
+        elif path in ("/api/restore/state", "/api/restore/sources", "/api/restore/logs", "/api/restore/log"):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if path == "/api/restore/state":
+                self._json(offsite_restore.state(force=bool(q.get("force"))))
+            elif path == "/api/restore/sources":
+                self._json({"sources": offsite_restore.sources_overview()})
+            elif path == "/api/restore/logs":
+                self._json({"logs": offsite_restore.logs_list()})
+            else:
+                text = offsite_restore.log_text((q.get("name") or [""])[0])
+                self._json({"text": text} if text is not None else {"error": "Protokoll nicht gefunden"},
+                           200 if text is not None else 404)
         else:
             self._json({"error": "Not found"}, 404)
 
@@ -2861,37 +2668,32 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json({"ok": True, "status": status})
         elif path == "/api/recovery/pbs_lxc/start":
-            vzdump_file      = body.get("vzdump_file", "")
-            pve_node         = body.get("pve_node", "nas")
-            target_vmid      = body.get("target_vmid", 901)
-            os_storage       = body.get("os_storage", "local-lvm")
-            data_zfs_dataset = body.get("data_zfs_dataset", "ZPool/PBS-recovered")
-            offsite_pbs_path = body.get("offsite_pbs_path", "ZPool/PBS")
-            if body.get("_reset"):
+            ok, msg = start_pbs_lxc_restore(body.get("vzdump_file", ""), body.get("target_vmid"),
+                                            body.get("os_storage", ""))
+            self._json({"ok": ok, "message": msg}, 200 if ok else 409)
+        elif path == "/api/recovery/pbs_lxc/reset":
+            if _PBS_LXC_THREAD and _PBS_LXC_THREAD.is_alive():
+                self._json({"ok": False, "message": "Läuft noch"}, 409)
+            else:
                 _pbs_lxc_status_write("idle")
-                self._json({"ok": True, "message": "Reset"})
-                return
-            offsite_snapshot = body.get("offsite_snapshot", "")
-            ok, msg = start_pbs_lxc_restore(
-                vzdump_file, pve_node, target_vmid, os_storage,
-                data_zfs_dataset, offsite_pbs_path, offsite_snapshot)
+                self._json({"ok": True, "message": "Zurückgesetzt"})
+        elif path == "/api/restore/preview":
+            res = offsite_restore.preview(body.get("sources") or [], body.get("snapshot", ""),
+                                          body.get("mode", "side"))
+            res.pop("probe", None)
+            res.pop("plan", None)
+            self._json(res, 200 if res.get("ok") else 409)
+        elif path == "/api/restore/start":
+            ok, msg = offsite_restore.start(body.get("action", ""), rid=body.get("id") or None,
+                                            dests=body.get("sources") or [], snapshot=body.get("snapshot", ""),
+                                            confirm=body.get("confirm", ""))
             self._json({"ok": ok, "message": msg}, 200 if ok else 409)
-        elif path == "/api/backuppc_restore/start":
-            opts = read_options()
-            docker_host    = body.get("docker_host",    opts.get("backuppc_docker_host", ""))
-            container_name = body.get("container_name", opts.get("backuppc_container_name", "backuppc"))
-            data_path      = body.get("data_path",      opts.get("backuppc_data_path", "/ZPool/BackupPC"))
-            config_path    = body.get("config_path",    opts.get("backuppc_config_path", "/ZPool/Docker/backuppc/config"))
-            home_path      = body.get("home_path",      opts.get("backuppc_home_path", "/ZPool/Docker/backuppc/home"))
-            sshconfig_path = body.get("sshconfig_path", opts.get("backuppc_sshconfig_path", "/ZPool/Docker/backuppc/ssh_config"))
-            offsite_snapshot = body.get("offsite_snapshot", "")
-            ok, msg = start_bppc_restore(
-                docker_host, container_name, data_path, config_path,
-                home_path, sshconfig_path, offsite_snapshot)
+        elif path == "/api/restore/abort":
+            ok, msg = offsite_restore.abort()
             self._json({"ok": ok, "message": msg}, 200 if ok else 409)
-        elif path == "/api/backuppc_restore/reset":
-            _bppc_status_write("idle")
-            self._json({"ok": True, "message": "Reset"})
+        elif path == "/api/restore/unblock":
+            ok, msg = offsite_restore.unblock(body.get("id", ""), body.get("confirm", ""))
+            self._json({"ok": ok, "message": msg}, 200 if ok else 409)
         else:
             self._json({"error": "Not found"}, 404)
 

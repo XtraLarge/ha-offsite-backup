@@ -129,6 +129,17 @@ if [[ "\$sessions" == *"\$SCREEN_NAME"* ]]; then
   echo "__ALREADY_RUNNING__"
   exit 0
 fi
+# Keine Sicherung waehrend einer Rueckholung und solange eine Rueckholung an den
+# Originalort unvollstaendig ist: sonst spiegelte dieser Lauf einen halben
+# Stand zur Storage Box (--delete).
+if [[ "\$sessions" == *".offsite-restore"* ]] || pgrep -f /dev/shm/offsite-restore/restore_nas.sh >/dev/null 2>&1; then
+  echo "__RESTORE_ACTIVE__"
+  exit 0
+fi
+if [[ -f /var/lib/offsite-restore/backup-blocked ]]; then
+  echo "__RESTORE_BLOCKED__ \$(cut -d' ' -f1 /var/lib/offsite-restore/backup-blocked)"
+  exit 0
+fi
 
 rm -rf "\$RUNDIR"
 mkdir -p "\$RUNDIR"
@@ -175,6 +186,14 @@ echo "$launch_out"
 case "$launch_out" in
   *__ALREADY_RUNNING__*)
     echo "$(date '+%F %T'): Es läuft bereits ein Backup auf der NAS – breche ab."
+    exit 1
+    ;;
+  *__RESTORE_ACTIVE__*)
+    echo "$(date '+%F %T'): Auf der NAS läuft eine Rückholung (Offsite zurückholen) – Backup nicht gestartet."
+    exit 1
+    ;;
+  *__RESTORE_BLOCKED__*)
+    echo "$(date '+%F %T'): Backup gesperrt: eine Rückholung an den Originalort ist unvollständig – im Dashboard unter \"Offsite zurückholen\" fortsetzen oder zurückrollen. Nicht gestartet."
     exit 1
     ;;
   *__STARTED__*)
