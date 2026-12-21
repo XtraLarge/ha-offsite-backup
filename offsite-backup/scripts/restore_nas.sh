@@ -342,21 +342,22 @@ run_rsync() {   # label src dst [zusaetzliche Optionen ...]
 # Kollisionsfreier Schluessel je Eintrag (a/b und a_b duerfen nicht zusammenfallen,
 # Codex-Befund zu #22).
 # Die Storage Box speichert keine fremden Eigentuemer: alles kommt mit der
-# uid/gid des Box-Benutzers zurueck (Befund 2026-12-21, Live-Test). Nach der
-# Uebertragung von der Box werden genau diese Dateien dem Eigentuemer aus dem
-# Plan uebergeben (chown --from: andere Eigentuemer bleiben unberuehrt).
-# Rechte und Zeitstempel bewahrt die Box.
-map_owner() {   # Eintrag Ziel
-  local i="$1" dst="$2" own="${I_OWN[$1]}" from
+# uid/gid des Box-Benutzers zurueck (Befund 2026-12-21, Live-Test). Bei einer
+# Uebertragung von der Box setzt rsync deshalb beim Empfang den Eigentuemer aus
+# dem Plan (--chown). rsync setzt die Rechte danach, Setuid/Setgid bleiben so
+# erhalten (ein nachgeschaltetes chown haette sie geloescht, Codex-Befund zu #23).
+owner_opts() {   # Eintrag -> Optionen auf stdout (je Zeile eine)
+  local i="$1"
   is_remote || return 0
-  if [[ -z "$own" ]]; then
+  [[ -n "${I_OWN[$i]}" ]] && printf '%s\n' "--chown=${I_OWN[$i]}"
+  return 0
+}
+owner_hint() {
+  local i="$1"
+  if is_remote && [[ -z "${I_OWN[$i]}" ]]; then
     say "Hinweis: ${I_DEST[$i]}: Eigentuemer unbekannt – Dateien gehoeren dem Storage-Box-Benutzer"
-    return 0
   fi
-  from="$(stat -c '%u:%g' -- "$dst")" || { say "FEHLER: $dst nicht lesbar"; return 1; }
-  [[ "$from" == "$own" ]] && return 0
-  say "  Eigentuemer ${I_DEST[$i]}: $from -> $own"
-  chown -R -h --from="$from" "$own" -- "$dst" || { say "FEHLER: Eigentuemer von $dst nicht setzbar"; return 1; }
+  return 0
 }
 
 key_of() { printf '%s' "$1" | sha256sum | cut -c1-32; }
@@ -370,21 +371,21 @@ is_done() { resume_ok || return 1; [[ -f "$(RES_DIR)/$1" ]] && grep -qxF -- "$2"
 
 # Eintrag i uebertragen: Verzeichnis (mit Spiegel-Loeschung) oder Datei.
 transfer_item() {
-  local i="$1" kind="$2" src dst key
+  local i="$1" kind="$2" src dst key own=()
   src="$(src_of "$i")"; dst="$(dst_of "$i")"; key="$(key_of "${I_DEST[$i]}")"
+  mapfile -t own < <(owner_opts "$i")
+  owner_hint "$i"
   if is_done "$key" "__item__"; then say "[$((i+1))/$N] ${I_DEST[$i]}: bereits fertig (frueherer Lauf)"; return 0; fi
   progress "Uebertragung $((i+1))/$N: ${I_DEST[$i]}"
   if [[ "$kind" == f ]]; then
     mkdir -p "$(dirname "$dst")"
-    run_rsync "${I_DEST[$i]}" "$src" "$dst" || return 1
-    map_owner "$i" "$dst" || return 1
+    run_rsync "${I_DEST[$i]}" "$src" "$dst" ${own[@]+"${own[@]}"} || return 1
     done_mark "$key" "__item__"; return 0
   fi
   mkdir -p "$dst"
   if [[ "${I_PAR[$i]}" != true ]]; then
     say "[$((i+1))/$N] ${I_DEST[$i]}: $src/ -> $dst/"
-    run_rsync "${I_DEST[$i]}" "$src/" "$dst/" --delete || return 1
-    map_owner "$i" "$dst" || return 1
+    run_rsync "${I_DEST[$i]}" "$src/" "$dst/" --delete ${own[@]+"${own[@]}"} || return 1
     done_mark "$key" "__item__"; return 0
   fi
 
@@ -412,7 +413,7 @@ transfer_item() {
     fi
   done < <(find "$dst" -mindepth 1 -maxdepth 2 -type d -printf '%P\n')
   say "[$((i+1))/$N] ${I_DEST[$i]}: Struktur-Pass, dann ${#shards[@]} Teile mit $JOBS Streams"
-  run_rsync "${I_DEST[$i]} (Struktur)" "$src/" "$dst/" --delete -f '- /*/*/**' || return 1
+  run_rsync "${I_DEST[$i]} (Struktur)" "$src/" "$dst/" --delete -f '- /*/*/**' ${own[@]+"${own[@]}"} || return 1
   local rc_dir; rc_dir="$(mktemp -d "$RUNDIR/shards.XXXXXX")"
   local total="${#shards[@]}" n=0 sh
   for sh in "${shards[@]}"; do
@@ -420,7 +421,7 @@ transfer_item() {
     if is_done "$key" "$sh"; then continue; fi
     while (( $(jobs -rp | wc -l) >= JOBS + 0 )); do wait -n 2>/dev/null || true; done
     (
-      if run_rsync "${I_DEST[$i]}/$sh" "$src/$sh/" "$dst/$sh/" --delete; then
+      if run_rsync "${I_DEST[$i]}/$sh" "$src/$sh/" "$dst/$sh/" --delete ${own[@]+"${own[@]}"}; then
         done_mark "$key" "$sh"
         say "  Teil fertig: $sh"
       else
@@ -433,7 +434,6 @@ transfer_item() {
   local fails; fails="$(find "$rc_dir" -type f -name 'fail.*' | wc -l)"
   rm -rf "$rc_dir"
   if (( fails > 0 )); then say "FEHLER: $fails von $total Teilen fehlgeschlagen"; return 1; fi
-  map_owner "$i" "$dst" || return 1
   done_mark "$key" "__item__"
 }
 
