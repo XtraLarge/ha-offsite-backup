@@ -37,7 +37,7 @@ extract() {
   ' "$TARGET"
 }
 
-for fn in snapshot_subpath snapshot_children_guard resolve_strict_dir; do
+for fn in snapshot_subpath snapshot_children_guard join_path resolve_strict_dir; do
   grep -q "^${fn}() {" "$TARGET" || { echo "FAIL [setup] $fn fehlt in $TARGET"; exit 1; }
 done
 
@@ -46,6 +46,7 @@ LIB="$WORK/lib.sh"
   echo 'run_root() { "$@"; }'
   extract snapshot_subpath
   extract snapshot_children_guard
+  extract join_path
   extract resolve_strict_dir
 } > "$LIB"
 
@@ -71,6 +72,8 @@ check_sp "'..' absolut"                 /ZPool /ZPool/PBS/../x    "1|"
 check_sp "'..' relativ"                 /ZPool ../etc             "1|"
 check_sp "'.' relativ"                  /ZPool ./PBS              "1|"
 check_sp "'//'"                         /ZPool PBS//NAS           "1|"
+check_sp "Mountpoint / absolut"         /      /tmp/x             "0|tmp/x"
+check_sp "Mountpoint / leer"            /      ""                 "0|"
 
 # --- 2. snapshot_children_guard ------------------------------------------------
 # zfs-Attrappe: "zfs list -H -o name,mountpoint -r -t filesystem <ds>" -> $STUB_DIR/list
@@ -93,6 +96,10 @@ if guard ZPool /ZPool/Imagefoo; then ok "guard" "Praefix-Falle /ZPool/Imagefoo -
 if ! guard ZPool /ZPool/BackupPC/pc; then ok "guard" "Ordner IM Unter-Dataset (/ZPool/BackupPC/pc) -> Abbruch"; else bad "guard" "Ordner im Unter-Dataset zugelassen (wuerde veralteten Unterbau kopieren)"; fi
 printf 'ZPool/BackupPC\t/ZPool/BackupPC\n' > "$WORK/list"
 if guard ZPool/BackupPC /ZPool/BackupPC; then ok "guard" "Dataset ohne Unter-Datasets (bisheriger Fall) -> ok"; else bad "guard" "bisherige BackupPC-Quelle abgewiesen"; fi
+printf 'rpool/ROOT\t/\nrpool/ROOT/var\t/var\n' > "$WORK/list"
+if guard rpool/ROOT /tmp; then ok "guard" "Dataset auf /, Ordner /tmp ohne Unter-Dataset -> ok"; else bad "guard" "/tmp unter / faelschlich abgewiesen"; fi
+if ! guard rpool/ROOT /; then ok "guard" "Dataset auf / ganz kopieren mit Unter-Dataset -> Abbruch"; else bad "guard" "/ mit Unter-Dataset zugelassen"; fi
+if ! guard rpool/ROOT /var/log; then ok "guard" "Ordner im Unter-Dataset /var -> Abbruch"; else bad "guard" "/var/log im Unter-Dataset zugelassen"; fi
 printf 'ZPool\t/ZPool\nZPool/old\tlegacy\nZPool/swap\tnone\n' > "$WORK/list"
 if guard ZPool /ZPool; then ok "guard" "legacy/none-Mountpoints ignoriert"; else bad "guard" "legacy/none faelschlich gewertet"; fi
 touch "$WORK/fail"
@@ -140,6 +147,8 @@ ln -s real "$R/snap/rel"
 rs() { bash -c "set -euo pipefail; source '$LIB'; resolve_strict_dir \"\$1\" \"\$2\"" _ "$1" "$2" 2>/dev/null; }
 if [[ "$(rs "$R/snap" PBS/NAS)" == "$R/snap/PBS/NAS" ]]; then ok "strikt" "normaler Unterordner"; else bad "strikt" "normaler Unterordner abgewiesen"; fi
 if [[ "$(rs "$R/snap" "")" == "$R/snap" ]]; then ok "strikt" "leerer Unterpfad = Basis"; else bad "strikt" "Basis abgewiesen"; fi
+if [[ "$(rs / tmp)" == "/tmp" ]]; then ok "strikt" "Basis / + tmp -> /tmp"; else bad "strikt" "Basis / falsch behandelt"; fi
+if [[ "$(rs / "")" == "/" ]]; then ok "strikt" "Basis / ohne Unterpfad -> /"; else bad "strikt" "Basis / ohne Unterpfad falsch"; fi
 if ! rs "$R/snap" LINK >/dev/null; then ok "strikt" "absoluter Link nach draussen -> Abbruch"; else bad "strikt" "Link nach draussen zugelassen"; fi
 if ! rs "$R/snap" rel >/dev/null; then ok "strikt" "relativer Link im Snapshot -> Abbruch"; else bad "strikt" "relativer Link zugelassen"; fi
 if ! rs "$R/snap" fehlt >/dev/null; then ok "strikt" "fehlender Ordner -> Abbruch"; else bad "strikt" "fehlender Ordner zugelassen"; fi
