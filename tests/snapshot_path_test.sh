@@ -124,7 +124,7 @@ if grep -q -F '"$MP/.zfs/snapshot/$SNAP/"' "$TARGET"; then
 else
   ok "quelle" "kein Aufruf ohne Unterpfad mehr"
 fi
-if sed -n "$((L_MAIN-6)),${L_MAIN}p" "$TARGET" | grep -q '\[\[ ! -d "$SNAP_DIR" \]\]'; then
+if sed -n "$((L_MAIN-6)),${L_MAIN}p" "$TARGET" | grep -q -F 'if ! run_root test -d "$SNAP_DIR"; then'; then
   ok "quelle" "Unterordner muss im Snapshot existieren"
 else
   bad "quelle" "keine Pruefung, ob der Unterordner im Snapshot existiert"
