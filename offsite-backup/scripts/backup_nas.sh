@@ -539,6 +539,155 @@ done
 # Zeitpunkt fuer alle Quellen, und eine Pause waehrend einer frueheren Quelle
 # verwirft den Fortsetzungsstand nicht, weil spaetere Quellen ihren Snapshot
 # schon haben (resume_init verlangt die Snapshots aller offenen Quellen).
+# --- Snapshot-Quelle mit path: nur ein Unterordner des Datasets (1.18.0) ---
+# Ohne path wird wie bisher das ganze Dataset aus dem Snapshot kopiert. Mit path
+# nur dieser Ordner, absolut unter dem Mountpoint (/ZPool/PBS/NAS) oder relativ
+# dazu (PBS/NAS). Anlass: Der PBS-Datastore liegt im Wurzel-Dataset ZPool und
+# wurde deshalb ohne Snapshot (live) kopiert. Ausgabe: relativer Unterpfad,
+# leer = ganzes Dataset. rc 1 bei ungueltigem path.
+snapshot_subpath() {
+  local mp="${1%/}" p="$2" rel
+  if [[ -z "$p" ]]; then
+    return 0
+  fi
+  if [[ "$p" == /* ]]; then
+    if [[ "${p%/}" == "$mp" ]]; then
+      return 0
+    fi
+    if [[ "$p" != "$mp"/* ]]; then
+      echo "path $p liegt nicht unter dem Mountpoint $mp" >&2
+      return 1
+    fi
+    rel="${p#"$mp"/}"
+  else
+    rel="$p"
+  fi
+  rel="${rel%/}"
+  case "/$rel/" in
+    */../*|*/./*|*//*)
+      echo "path $p enthaelt '..', '.' oder '//'" >&2
+      return 1 ;;
+  esac
+  printf '%s' "$rel"
+}
+
+# Unter-Datasets erscheinen im Snapshot ihres Eltern-Datasets als LEERE Ordner.
+# Laege eines im kopierten Bereich, fehlten seine Daten offsite, und rsync
+# --delete wuerde sie am Ziel loeschen (z. B. dataset ZPool ohne path: dann
+# waeren BackupPC, Image usw. leer). Deshalb Abbruch vor dem ersten Snapshot.
+snapshot_children_guard() {
+  local ds="$1" srcdir="$2" list name mp
+  [[ "$srcdir" == "/" ]] || srcdir="${srcdir%/}"
+  if ! list="$(run_root zfs list -H -o name,mountpoint -r -t filesystem "$ds")"; then
+    echo "zfs list fuer $ds fehlgeschlagen" >&2
+    return 1
+  fi
+  while IFS=$'\t' read -r name mp; do
+    [[ -z "$name" || "$name" == "$ds" ]] && continue
+    case "$mp" in none|legacy|-|"") continue ;; esac
+    if [[ "$srcdir" == "/" || "${mp%/}" == "$srcdir" || "${mp%/}" == "$srcdir"/* ]]; then
+      echo "Unter-Dataset $name (Mountpoint $mp) liegt im kopierten Bereich $srcdir" >&2
+      return 1
+    fi
+    # Umgekehrt: Liegt der Ordner IN einem Unter-Dataset, zeigt der Snapshot des
+    # Eltern-Datasets nur den darunterliegenden (veralteten oder leeren) Ordner.
+    if [[ "$srcdir" == "${mp%/}"/* ]]; then
+      echo "Ordner $srcdir liegt im Unter-Dataset $name (Mountpoint $mp) - dieses Dataset direkt als Quelle nehmen" >&2
+      return 1
+    fi
+  done <<<"$list"
+  return 0
+}
+
+# Ordner <basis>/<unterpfad> aufloesen und nur zurueckgeben, wenn kein Teil des
+# Unterpfads ein symbolischer Link ist: Ein Link (z. B. PBS -> /ZPool/data) wuerde
+# aus dem Snapshot herausfuehren und unbemerkt LIVE-Daten kopieren (Codex-Befund
+# zu #20). rc 1, wenn der Ordner fehlt oder der aufgeloeste Pfad abweicht.
+# Pfad + Unterpfad zusammensetzen; "/" bleibt "/" (Dataset auf / eingehaengt,
+# Codex-Befund zu #20), kein doppelter Schraegstrich.
+join_path() {
+  local base="$1" sub="$2"
+  [[ "$base" == "/" ]] || base="${base%/}"
+  if [[ -z "$sub" ]]; then
+    printf '%s' "$base"
+  elif [[ "$base" == "/" ]]; then
+    printf '/%s' "$sub"
+  else
+    printf '%s/%s' "$base" "$sub"
+  fi
+}
+
+resolve_strict_dir() {
+  local base="$1" sub="$2" path want real breal
+  path="$(join_path "$base" "$sub")"
+  if ! breal="$(run_root realpath -e -- "$(join_path "$base" "")")"; then
+    echo "$base existiert nicht" >&2
+    return 1
+  fi
+  want="$(join_path "$breal" "$sub")"
+  if ! real="$(run_root realpath -e -- "$path")"; then
+    echo "$path existiert nicht" >&2
+    return 1
+  fi
+  if [[ "$real" != "$want" ]]; then
+    echo "$path fuehrt ueber einen symbolischen Link nach $real" >&2
+    return 1
+  fi
+  if ! run_root test -d "$real"; then
+    echo "$real ist kein Ordner" >&2
+    return 1
+  fi
+  printf '%s' "$real"
+}
+
+# Alle Snapshot-Quellen pruefen, BEVOR ein Snapshot angelegt oder etwas
+# uebertragen wird: ein Konfigurationsfehler soll nichts halb kopieren.
+NUM_CHECK="$(jq 'length' <<<"$SOURCES_JSON")"
+for ((i=0; i<NUM_CHECK; i++)); do
+  C_ENTRY="$(jq -c ".[$i]" <<<"$SOURCES_JSON")"
+  [[ "$(jq -r '.snapshot // false' <<<"$C_ENTRY")" == "true" ]] || continue
+  C_DS="$(jq -r '.dataset // ""' <<<"$C_ENTRY")"
+  C_PATH="$(jq -r '.path // ""' <<<"$C_ENTRY")"
+  C_DEST="$(jq -r '.dest' <<<"$C_ENTRY")"
+  [[ -z "$C_DS" ]] && continue   # meldet die Hauptschleife als Fehler
+  # In einer frueheren Etappe fertig uebertragen: wird nicht mehr gelesen,
+  # also auch nicht mehr pruefen (Codex-Befund zu #20).
+  if resume_is_done "src" "$C_DEST"; then
+    continue
+  fi
+  if ! C_MP="$(run_root zfs get -H -o value mountpoint "$C_DS")"; then
+    echo "$(date '+%F %T'): FEHLER: Dataset $C_DS nicht gefunden (dest=$C_DEST)"
+    exit 1
+  fi
+  if ! C_SUB="$(snapshot_subpath "$C_MP" "$C_PATH")"; then
+    echo "$(date '+%F %T'): FEHLER: ungueltiger path '$C_PATH' fuer Snapshot-Quelle (dest=$C_DEST)"
+    exit 1
+  fi
+  # Bei einer Fortsetzung zaehlt der aufbewahrte Snapshot, nicht der Live-Stand:
+  # Ein inzwischen umbenannter Live-Ordner darf die Fortsetzung nicht verhindern.
+  C_BASE="$C_MP"
+  if (( RESUME == 1 )) && run_root zfs list -H -o name "${C_DS}@${SNAPSHOT_PREFIX}_${SNAP_TS}" >/dev/null 2>&1; then
+    C_BASE="$C_MP/.zfs/snapshot/${SNAPSHOT_PREFIX}_${SNAP_TS}"
+  fi
+  if ! resolve_strict_dir "$C_BASE" "$C_SUB" >/dev/null; then
+    echo "$(date '+%F %T'): FEHLER: path '$C_PATH' der Snapshot-Quelle ist kein Ordner ohne symbolische Links (dest=$C_DEST)"
+    exit 1
+  fi
+  # Unterpfad ist linkfrei geprueft -> Live-Pfad textuell fuer den Abgleich mit den Mountpoints.
+  if ! C_MPR="$(run_root realpath -e -- "$C_MP")"; then
+    echo "$(date '+%F %T'): FEHLER: Mountpoint $C_MP von $C_DS nicht erreichbar (dest=$C_DEST)"
+    exit 1
+  fi
+  C_DIR="$(join_path "$C_MPR" "$C_SUB")"
+  if ! snapshot_children_guard "$C_DS" "$C_DIR"; then
+    echo "$(date '+%F %T'): FEHLER: Snapshot-Quelle $C_DS${C_SUB:+ (path $C_SUB)} enthaelt Unter-Datasets – mit path auf einen Ordner ohne Unter-Datasets begrenzen (dest=$C_DEST)"
+    exit 1
+  fi
+  if [[ -n "$C_SUB" ]]; then
+    echo "$(date '+%F %T'): Snapshot-Quelle $C_DS: nur Unterordner $C_SUB (dest=$C_DEST)"
+  fi
+done
+
 while IFS=$'\t' read -r ds dest; do
   [[ -z "$ds" ]] && continue
   if resume_is_done "src" "$dest"; then continue; fi
@@ -574,10 +723,19 @@ for ((i=0; i<NUM_SRC; i++)); do
       echo "$(date '+%F %T'): FEHLER: Snapshot ${S_DATASET}@${SNAP} fehlt"
       exit 1
     fi
+    # path (1.18.0): nur dieser Unterordner aus dem Snapshot; vorab geprueft.
+    if ! S_SUB="$(snapshot_subpath "$MP" "$S_PATH")"; then
+      echo "$(date '+%F %T'): FEHLER: ungueltiger path '$S_PATH' (dest=$S_DEST)"
+      exit 1
+    fi
+    if ! SNAP_DIR="$(resolve_strict_dir "$MP/.zfs/snapshot/$SNAP" "$S_SUB")"; then
+      echo "$(date '+%F %T'): FEHLER: Ordner fehlt im Snapshot oder fuehrt ueber einen Link hinaus (dest=$S_DEST)"
+      exit 1
+    fi
     if [[ "$S_PAR" == "true" ]]; then
-      RESUME_SRC_KEY="$S_DEST" run_rsync_parallel "$MP/.zfs/snapshot/$SNAP/" "$DST_REMOTE"
+      RESUME_SRC_KEY="$S_DEST" run_rsync_parallel "$SNAP_DIR/" "$DST_REMOTE"
     else
-      run_rsync "$MP/.zfs/snapshot/$SNAP/" "${OFFSITE_USER}@${OFFSITE_HOST}:${DST_REMOTE%/}/"
+      run_rsync "$SNAP_DIR/" "${OFFSITE_USER}@${OFFSITE_HOST}:${DST_REMOTE%/}/"
     fi
     resume_mark_done "src" "$S_DEST"
     if snapshot_still_needed "$S_DATASET"; then

@@ -115,3 +115,4 @@ jobs:
           bash tests/hetzner_api_retry_test.sh
           bash tests/backuppc_guard_test.sh
           bash tests/resume_snapshot_test.sh
+          bash tests/snapshot_path_test.sh
