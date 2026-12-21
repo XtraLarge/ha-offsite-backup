@@ -2377,11 +2377,12 @@ async function restorePreview() {
   if (!d.ok) { box.innerHTML = `<span style="color:#c62828">${esc(d.message)}</span>`; return; }
   _rsPreview = {dests: dests, snapshot: snapshot, mode: mode};
   const where = mode === 'side' ? 'Nebenablage' : 'Originalort';
-  let h = `<table style="width:100%;border-collapse:collapse;margin:.3rem 0"><tr style="background:#f0f0f0"><th style="text-align:left;padding:.25rem .4rem">Quelle</th><th style="text-align:left;padding:.25rem .4rem">${where}</th><th style="text-align:left;padding:.25rem .4rem">Dienst</th><th style="text-align:right;padding:.25rem .4rem">Größe</th></tr>`;
+  let h = `<table style="width:100%;border-collapse:collapse;margin:.3rem 0"><tr style="background:#f0f0f0"><th style="text-align:left;padding:.25rem .4rem">Quelle</th><th style="text-align:left;padding:.25rem .4rem">${where}</th><th style="text-align:left;padding:.25rem .4rem">Dienst</th><th style="text-align:left;padding:.25rem .4rem">Eigentümer</th><th style="text-align:right;padding:.25rem .4rem">Größe</th></tr>`;
   for (const r of d.rows) {
     h += `<tr style="border-top:1px solid #eee"><td style="padding:.25rem .4rem"><code>${esc(r.dest)}</code></td>`
        + `<td style="padding:.25rem .4rem"><code>${esc(mode === 'side' ? r.side : r.target)}</code></td>`
        + `<td style="padding:.25rem .4rem">${esc(mode === 'orig' && r.service ? r.service + ' – wird gestoppt' : (r.service || '–'))}</td>`
+       + `<td style="padding:.25rem .4rem">${esc(r.owner || '?')}</td>`
        + `<td style="text-align:right;padding:.25rem .4rem">${r.size_gb != null ? esc(r.size_gb) + ' GB' : '?'}</td></tr>`;
   }
   h += '</table>';

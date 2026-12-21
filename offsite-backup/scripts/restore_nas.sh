@@ -210,8 +210,10 @@ if [[ -n "$SNAP" ]]; then BOXBASE="$OFFSITE_PATH/.zfs/snapshot/$SNAP"; else BOXB
 valid_abs "$BOXBASE/x" || { die $EX_PRE "ungueltiger Offsite-Pfad '$OFFSITE_PATH'"; }
 
 # Plan-Eintraege einlesen und pruefen.
-I_DEST=(); I_PAR=(); I_SVC=(); I_TGT=(); I_SIDE=(); I_SIDEDS=(); I_SNAPDS=(); I_SNAPREL=(); I_CREATE=(); I_EST=()
-while IFS=$'\t' read -r dest par svc tgt side sideds snapds snaprel create est; do
+I_DEST=(); I_PAR=(); I_SVC=(); I_TGT=(); I_SIDE=(); I_SIDEDS=(); I_SNAPDS=(); I_SNAPREL=(); I_CREATE=(); I_EST=(); I_OWN=()
+while IFS=$'\t' read -r dest par svc tgt side sideds snapds snaprel create est own; do
+  [[ "$own" == "-" ]] && own=""
+  [[ -z "$own" || "$own" =~ ^[0-9]+:[0-9]+$ ]] || { die $EX_PRE "ungueltiger Eigentuemer '$own' im Plan"; }
   [[ "$snapds" == "-" ]] && snapds=""
   [[ "$snaprel" == "-" ]] && snaprel=""
   [[ "$create" == "-" ]] && create=""
@@ -230,13 +232,14 @@ while IFS=$'\t' read -r dest par svc tgt side sideds snapds snaprel create est; 
   [[ "$par" == true || "$par" == false ]] || { die $EX_PRE "parallel muss true/false sein"; }
   [[ "$est" =~ ^[0-9]+$ ]] || est=0
   I_DEST+=("$dest"); I_PAR+=("$par"); I_SVC+=("$svc"); I_TGT+=("$tgt"); I_SIDE+=("$side")
-  I_SIDEDS+=("$sideds"); I_SNAPDS+=("$snapds"); I_SNAPREL+=("$snaprel"); I_CREATE+=("$create"); I_EST+=("$est")
+  I_SIDEDS+=("$sideds"); I_SNAPDS+=("$snapds"); I_SNAPREL+=("$snaprel"); I_CREATE+=("$create"); I_EST+=("$est"); I_OWN+=("$own")
 done < <(jq -r '.items[] | [.dest, (.parallel|tostring), (if (.service//"")=="" then "-" else .service end),
                  .target, .side, .side_dataset,
                  (if (.snap_dataset//"")=="" then "-" else .snap_dataset end),
                  (if (.snap_rel//"")=="" then "-" else .snap_rel end),
                  (if (.create_dataset//"")=="" then "-" else .create_dataset end),
-                 ((.est_bytes//0)|tostring)] | @tsv' "$PLAN")
+                 ((.est_bytes//0)|tostring),
+                 (if (.owner//"")=="" then "-" else .owner end)] | @tsv' "$PLAN")
 N="${#I_DEST[@]}"
 (( N > 0 )) || { die $EX_PRE "Plan ohne Eintraege"; }
 # Zwei Eintraege duerfen sich nicht ueberlappen (sonst loescht einer den anderen).
@@ -338,6 +341,24 @@ run_rsync() {   # label src dst [zusaetzliche Optionen ...]
 
 # Kollisionsfreier Schluessel je Eintrag (a/b und a_b duerfen nicht zusammenfallen,
 # Codex-Befund zu #22).
+# Die Storage Box speichert keine fremden Eigentuemer: alles kommt mit der
+# uid/gid des Box-Benutzers zurueck (Befund 2026-12-21, Live-Test). Nach der
+# Uebertragung von der Box werden genau diese Dateien dem Eigentuemer aus dem
+# Plan uebergeben (chown --from: andere Eigentuemer bleiben unberuehrt).
+# Rechte und Zeitstempel bewahrt die Box.
+map_owner() {   # Eintrag Ziel
+  local i="$1" dst="$2" own="${I_OWN[$1]}" from
+  is_remote || return 0
+  if [[ -z "$own" ]]; then
+    say "Hinweis: ${I_DEST[$i]}: Eigentuemer unbekannt – Dateien gehoeren dem Storage-Box-Benutzer"
+    return 0
+  fi
+  from="$(stat -c '%u:%g' -- "$dst")" || { say "FEHLER: $dst nicht lesbar"; return 1; }
+  [[ "$from" == "$own" ]] && return 0
+  say "  Eigentuemer ${I_DEST[$i]}: $from -> $own"
+  chown -R -h --from="$from" "$own" -- "$dst" || { say "FEHLER: Eigentuemer von $dst nicht setzbar"; return 1; }
+}
+
 key_of() { printf '%s' "$1" | sha256sum | cut -c1-32; }
 
 # Fortsetzungsstand: bei Live-Quelle ohne Backup-Sperre (box-side vom aktuellen
@@ -356,12 +377,14 @@ transfer_item() {
   if [[ "$kind" == f ]]; then
     mkdir -p "$(dirname "$dst")"
     run_rsync "${I_DEST[$i]}" "$src" "$dst" || return 1
+    map_owner "$i" "$dst" || return 1
     done_mark "$key" "__item__"; return 0
   fi
   mkdir -p "$dst"
   if [[ "${I_PAR[$i]}" != true ]]; then
     say "[$((i+1))/$N] ${I_DEST[$i]}: $src/ -> $dst/"
     run_rsync "${I_DEST[$i]}" "$src/" "$dst/" --delete || return 1
+    map_owner "$i" "$dst" || return 1
     done_mark "$key" "__item__"; return 0
   fi
 
@@ -410,6 +433,7 @@ transfer_item() {
   local fails; fails="$(find "$rc_dir" -type f -name 'fail.*' | wc -l)"
   rm -rf "$rc_dir"
   if (( fails > 0 )); then say "FEHLER: $fails von $total Teilen fehlgeschlagen"; return 1; fi
+  map_owner "$i" "$dst" || return 1
   done_mark "$key" "__item__"
 }
 
