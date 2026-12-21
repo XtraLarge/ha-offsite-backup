@@ -79,6 +79,12 @@ All fields are entered in the HA interface under **Add-on → Configuration**.
 | `mqtt_port` | MQTT broker port | `1883` |
 | `mqtt_user` | MQTT user | empty |
 | `mqtt_password` | MQTT password | empty |
+| `backuppc_container_name` | BackupPC Docker container (stopped/started by a restore) | `backuppc` |
+| `backuppc_lxc_vmid` | LXC that runs this Docker (0 = Docker directly on the storage host) | `0` |
+| `pbs_lxc_vmid` | PBS container (a datastore restore stops/starts PBS inside it) | `901` |
+| `pbs_datastore` | PBS datastore name (smoke test after a restore) | `NAS` |
+| `pbs_lxc_os_storage` | Storage for the root disk of a recreated PBS container | `local-lvm` |
+| `pbs_lxc_hetzner_dump_path` | vzdump location (path as on the storage box) | `ZPool/VMGuest/VMBackup/dump` |
 
 ### Entering SSH keys
 
@@ -123,6 +129,55 @@ The dashboard is reachable via the HA sidebar entry "Offsite Backup" (ingress on
 ### Snapshots card
 - Lists all snapshots of the storage box (name, date, description)
 - Snapshots can be selected directly in the dropdown of the BackupPC card
+
+### Restore-from-offsite card
+
+Brings backed-up data back from the storage box. Like the backup, the work runs
+detached on the storage host (screen session `offsite-restore`, offsite key in RAM
+only), with progress, a log and resume after interruption.
+
+1. Choose the **state**: current state or a storage-box snapshot.
+2. Choose the **sources** (from `backup_sources`).
+3. Choose the **target** and check the **preview**:
+   - **Side location** – new dataset `<pool>/OffsiteRestore/<id>`; nothing changes in
+     place, no services affected. For checking, single files, or as a step before switching.
+   - **Original location** – confirm with `ÜBERSCHREIBEN` (or `UEBERSCHREIBEN`). Flow: set
+     the backup lock → stop and verify affected services → safety snapshot
+     `@pre_restore_<id>` of every affected dataset → transfer as an exact mirror
+     (`--delete`) → start and test services → release the lock.
+
+Each restore is then listed with the applicable steps: **resume**, **switch**
+(complete side location to the original location, `UMSCHALTEN`), **roll back** (state
+before the restore from the safety snapshot, `ZURÜCKROLLEN`), **clean up** (delete side
+location and safety snapshots, `LÖSCHEN`) and **release lock** (`FREIGEBEN`).
+
+Safety rules: no backup during a restore, and the offsite backup stays locked until
+a restore to the original location is complete (otherwise a run would mirror a half
+state to the storage box); an existing safety snapshot is never replaced; no other
+datasets may be mounted below a target and targets must not overlap; a service that
+was not running stays off; if a service state cannot be determined, nothing starts.
+Smoke tests: BackupPC answers `BackupPC_serverMesg status info`; PBS knows the
+datastore, sees backups and the smallest backup passes a verify.
+
+Service mapping: sources with `recovery: topdir/import` belong to BackupPC
+(`backuppc_container_name`, plus `backuppc_lxc_vmid` when Docker runs inside an LXC);
+sources bind-mounted by the PBS container (`pbs_lxc_vmid`) belong to PBS (`pbs_datastore`).
+
+### Restore-PBS-server card
+
+Recreates the PBS container from a vzdump file stored on the storage host (location:
+`pbs_lxc_hetzner_dump_path`, path as on the storage box). Only to a free VMID
+(checked cluster-wide, no `--force`). If the original PBS (`pbs_lxc_vmid`) still
+exists, the new container is created but not started (same IP, same datastore).
+
+### After a total loss (order)
+
+1. Reinstall the storage host, set up the pool and `authorized_keys`, connect the add-on.
+2. **Restore from offsite → original location**: the source holding the vzdump files
+   (e.g. `ZPool/VMGuest`) and the PBS datastore (e.g. `ZPool/PBS/NAS`). Missing datasets are created.
+3. **Restore PBS server** from the newest vzdump file (same VMID as before).
+4. Restore the remaining guests (e.g. the Docker host running BackupPC) from PBS.
+5. **Restore from offsite → original location** for BackupPC (pool, config, home, ssh_config).
 
 ### Log card
 - Shows the last 100 lines of the backup log

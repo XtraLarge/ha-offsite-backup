@@ -17,6 +17,9 @@ import api  # noqa: E402
 
 # Marker auf temporaeren Pfad umbiegen (statt /data)
 tmp = tempfile.mkdtemp()
+import atexit as _atexit  # noqa: E402
+import shutil as _shutil  # noqa: E402
+_atexit.register(_shutil.rmtree, tmp, ignore_errors=True)  # keine Reste in /tmp
 api.BACKUP_STARTED_MARKER = os.path.join(tmp, "backup-started-at")
 
 fails = 0

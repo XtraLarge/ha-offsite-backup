@@ -15,6 +15,7 @@ A Home Assistant add-on repository for **automatic offsite backups via rsync + Z
 - **Storage-box snapshot** via API after a successful run (versioned restore points)
 - **Web dashboard** with status, live log, snapshot list and progress indicator
 - **BackupPC recovery at the push of a button** – accesses the offsite target directly via SSHFS, without copying data back
+- **Restore from offsite** – brings any backup source back to a side location or to the original location (services stopped and verified, safety snapshot first, roll back possible, backup locked until complete)
 - **MQTT auto-discovery** for status sensors, buttons and switches in Home Assistant
 
 ## Included add-ons
@@ -176,7 +177,7 @@ backup_sources:
 ## Security notes
 
 - All keys and tokens are `password` fields – not in the log, not in the dashboard API (`/api/options` hides sensitive fields).
-- The offsite key leaves the add-on **only via agent forwarding** and is never copied to the storage host.
+- The offsite key reaches the storage host **only in RAM** for the duration of a run: written to tmpfs, loaded into an `ssh-agent`, the file shredded at once; the agent ends with the run, also on abort.
 - The storage-host connection is restricted to the backup script via `command="bash -s"` – no interactive shell through this key.
 - Recovery mounts the offsite target **read-only** so it cannot disturb ongoing transfers.
 - `AppArmor` is disabled and `SYS_ADMIN` is set – needed exclusively for SSHFS (FUSE) in recovery.

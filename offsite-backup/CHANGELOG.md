@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.19.0 - 2026-12-21
+
+### Neu
+- **Offsite zurückholen.** Jede Sicherungsquelle lässt sich von der Storage Box
+  zurückholen – aktueller Stand oder ein Storage-Box-Snapshot – in eine
+  Nebenablage (`<pool>/OffsiteRestore/<id>`, ändert nichts am Bestand) oder an den
+  Originalort. Läuft losgelöst auf dem ZFS-Host wie das Backup (screen, Key nur im
+  RAM), mit Fortschritt, Protokoll, Fortsetzen, Umschalten, Zurückrollen und
+  Aufräumen. Am Originalort: Backup-Sperre, betroffene Dienste (BackupPC, PBS)
+  gestoppt und geprüft, Sicherungs-Snapshot `@pre_restore_<id>` vor der ersten
+  Änderung, exakter Spiegel, danach Dienste starten und testen (BackupPC
+  `serverMesg`, PBS Datastore + Stichprobe per verify). Bestätigung per Wort.
+- Neue Option `backuppc_lxc_vmid` (LXC, in dem der BackupPC-Docker läuft).
+
+### Geändert
+- **PBS-Server wiederherstellen** legt den Container nur noch aus einer vzdump-Datei
+  auf dem ZFS-Host an (die Daten holt „Offsite zurückholen“). Kein Hetzner-Zugriff
+  und kein dauerhafter Schlüssel auf dem ZFS-Host mehr; läuft der ursprüngliche PBS
+  noch, wird der neue Container nicht gestartet.
+- Entfernt: alter BackupPC-Restore (seit 1.18.1 gesperrt) und die Optionen
+  `nas_hetzner_key`, `backuppc_docker_host`, `backuppc_data_path`,
+  `backuppc_config_path`, `backuppc_home_path`, `backuppc_sshconfig_path`,
+  `pbs_lxc_data_zfs_dataset`, `pbs_lxc_hetzner_pbs_path`, `pbs_lxc_pve_node`.
+
+### Sicherheit
+- **ssh-agent endet mit dem Lauf, auch bei Abbruch.** Nach einem abgebrochenen
+  Backup blieb der Agent mit dem Offsite-Key als Waise im RAM des ZFS-Hosts.
+  Der Bootstrap beendet jetzt bei TERM/HUP/INT Lauf (samt rsync/ssh) und Agent,
+  der Key trägt eine Lebensdauer, und der Abbruch im Add-on beendet den Agent
+  zusätzlich gezielt (`agent.pid`).
+- Kein Backup während einer Rückholung und solange eine Rückholung an den
+  Originalort unvollständig ist (Add-on und Start-Skript auf dem ZFS-Host).
+- Vor jedem Schreiben an den Originalort prüft die Rückholung zur Laufzeit: das
+  Ziel liegt auf dem eingehängten Dataset, dessen Snapshot schützt; Ziele in einer
+  Einbindung des PBS-Containers stoppen den PBS, auch wenn der gespeicherte Plan
+  nichts davon wusste. PBS gilt nur als gestoppt, wenn Proxy und Backend aus sind.
+- Gemeinsame Sperre auf dem ZFS-Host (/run/lock/offsite-job.lock): Backup- und
+  Rückhol-Start prüfen und starten darunter, beide Läufe halten sie für ihre
+  Laufzeit. Ein Backup, das wegen einer Rückholung nicht startet, endet mit rc 76
+  (Etappen-Modus wartet, statt als Fehler zu zählen).
+
+### Tests
+- `tests/restore_engine_test.sh` (Rückhol-Maschine gegen Attrappen, inkl.
+  Abbruch, Fortsetzen, Zurückrollen, Fehlerfälle), `tests/restore_plan_test.py`
+  (Planung, Bestätigung, Start-Skript), `tests/bootstrap_agent_test.sh`.
+- Tests hinterlassen keine Verzeichnisse mehr in `/tmp`.
+
 ## 1.18.1 - 2026-12-21
 
 ### Sicherheit

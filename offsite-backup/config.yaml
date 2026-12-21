@@ -1,5 +1,5 @@
 name: Offsite Backup
-version: "1.18.1"
+version: "1.19.0"
 slug: offsite_backup
 description: Offsite Backup via rsync + ZFS Snapshot auf externen Storage-Host mit BackupPC-Recovery direkt auf Home Assistant.
 url: https://github.com/XtraLarge/ha-offsite-backup
@@ -39,18 +39,10 @@ options:
   pbs_namespace: "GVMHP"
   pbs_pve_storage_name: "PBS-GVMHP"
   pbs_lxc_vmid: 901
-  pbs_lxc_pve_node: "nas"
   pbs_lxc_os_storage: "local-lvm"
-  pbs_lxc_data_zfs_dataset: "ZPool/PBS-recovered"
-  pbs_lxc_hetzner_pbs_path: "ZPool/PBS"
   pbs_lxc_hetzner_dump_path: "ZPool/VMGuest/VMBackup/dump"
-  nas_hetzner_key: "/root/offsite-restore/id_ed25519_restore"
-  backuppc_docker_host: ""
   backuppc_container_name: "backuppc"
-  backuppc_data_path: "/ZPool/BackupPC"
-  backuppc_config_path: "/ZPool/Docker/backuppc/config"
-  backuppc_home_path: "/ZPool/Docker/backuppc/home"
-  backuppc_sshconfig_path: "/ZPool/Docker/backuppc/ssh_config"
+  backuppc_lxc_vmid: 0
   backuppc_smtp_host: ""
   backuppc_smtp_domain: ""
   pve_host: ""
@@ -138,18 +130,10 @@ schema:
   pbs_namespace: str
   pbs_pve_storage_name: str
   pbs_lxc_vmid: int
-  pbs_lxc_pve_node: str
   pbs_lxc_os_storage: str
-  pbs_lxc_data_zfs_dataset: str
-  pbs_lxc_hetzner_pbs_path: str
   pbs_lxc_hetzner_dump_path: str
-  nas_hetzner_key: str
-  backuppc_docker_host: str
   backuppc_container_name: str
-  backuppc_data_path: str
-  backuppc_config_path: str
-  backuppc_home_path: str
-  backuppc_sshconfig_path: str
+  backuppc_lxc_vmid: int?
   backuppc_smtp_host: str?
   backuppc_smtp_domain: str?
   pve_host: str
