@@ -223,7 +223,9 @@ while IFS=$'\t' read -r dest par svc tgt side sideds snapds snaprel create est; 
   [[ -z "$snaprel" ]] || valid_rel "$snaprel" || { die $EX_PRE "ungueltiger Pfad '$snaprel'"; }
   [[ -z "$create" ]] || valid_ds "$create" || { die $EX_PRE "ungueltiges Dataset '$create'"; }
   [[ -z "$snapds" || -z "$create" ]] || { die $EX_PRE "'$dest': Snapshot-Dataset und Neuanlage zugleich"; }
-  case "$svc" in ""|backuppc|pbs) ;; *) die $EX_PRE "unbekannter Dienst '$svc'" ;; esac
+  # Dienste als Komma-Liste (backuppc,pbs)
+  for s in ${svc//,/ }; do case "$s" in backuppc|pbs) ;; *) die $EX_PRE "unbekannter Dienst '$s'" ;; esac; done
+  svc="${svc//,/ }"
   [[ "$par" == true || "$par" == false ]] || { die $EX_PRE "parallel muss true/false sein"; }
   [[ "$est" =~ ^[0-9]+$ ]] || est=0
   I_DEST+=("$dest"); I_PAR+=("$par"); I_SVC+=("$svc"); I_TGT+=("$tgt"); I_SIDE+=("$side")
@@ -582,9 +584,10 @@ if (( PBS_VMID > 0 )) && [[ "$ACTION" =~ ^(box-orig|side-orig|undo)$ ]]; then
   while IFS= read -r b; do
     [[ -n "$b" ]] || continue
     for ((i = 0; i < N; i++)); do
-      if [[ "${I_SVC[$i]}" != pbs ]] && { under "$b" "${I_TGT[$i]}" || under "${I_TGT[$i]}" "$b"; }; then
+      # PBS hinzufuegen, BackupPC behalten (Codex-Befund zu #22: ein Ziel kann zu beiden gehoeren)
+      if [[ " ${I_SVC[$i]} " != *" pbs "* ]] && { under "$b" "${I_TGT[$i]}" || under "${I_TGT[$i]}" "$b"; }; then
         say "Hinweis: ${I_DEST[$i]} liegt in der Einbindung $b des PBS-Containers – PBS wird mit gestoppt"
-        I_SVC[i]=pbs
+        I_SVC[i]="${I_SVC[$i]:+${I_SVC[$i]} }pbs"
       fi
     done
   done < <(pbs_binds)
@@ -592,7 +595,7 @@ fi
 
 SERVICES=()
 for s in backuppc pbs; do
-  for ((i = 0; i < N; i++)); do [[ "${I_SVC[$i]}" == "$s" ]] && { SERVICES+=("$s"); break; }; done
+  for ((i = 0; i < N; i++)); do [[ " ${I_SVC[$i]} " == *" $s "* ]] && { SERVICES+=("$s"); break; }; done
 done
 
 # --- Aktionen ----------------------------------------------------------------
@@ -640,9 +643,18 @@ target_on() {   # Ziel Dataset
   ds_mounted "$d" || { say "FEHLER: Dataset $d ist nicht eingehaengt"; return 1; }
   [[ "$(fs_of "$(nearest_existing "$t")")" == "$d" ]] || { say "FEHLER: $t liegt nicht auf dem Dateisystem $d"; return 1; }
 }
+# Pfad ohne symbolische Verknuepfung (vorhandene Teile aufgeloest = Pfad selbst).
+# Sonst zeigte z. B. beim Zurueckrollen die Verknuepfung im Snapshot auf den
+# Live-Bestand (Codex-Befund zu #22).
+no_symlink() {
+  local r; r="$(realpath -m -- "$1" 2>/dev/null)" || r=""
+  [[ "$r" == "$1" ]] || { say "FEHLER: $1 enthaelt eine symbolische Verknuepfung (${r:-?})"; return 1; }
+}
 check_mounts() {
   local i d want
   for ((i = 0; i < N; i++)); do
+    no_symlink "${I_TGT[$i]}" || return 1
+    [[ "$ACTION" == side-orig ]] && { no_symlink "${I_SIDE[$i]}" || return 1; }
     # Umschalten liest aus der Nebenablage: sie muss eingehaengt sein, sonst
     # wuerde ein leerer Einhaengepunkt als Quelle das Ziel leeren.
     if [[ "$ACTION" == side-orig ]]; then
@@ -696,6 +708,7 @@ do_box_side() {
   fi
   for ((i = 0; i < N; i++)); do
     [[ -n "${SIDE_MNT[${I_SIDEDS[$i]}]:-}" ]] || side_root_ok "${I_SIDEDS[$i]}" || exit $EX_PRE
+    no_symlink "${I_SIDE[$i]}" || exit $EX_PRE
     if [[ "${I_SIDE[$i]}" != "${SIDE_MNT[${I_SIDEDS[$i]}]}"/* ]]; then
       die $EX_PRE "Nebenablage ${I_SIDE[$i]} liegt nicht unter ${SIDE_MNT[${I_SIDEDS[$i]}]}"
     fi

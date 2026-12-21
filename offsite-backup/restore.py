@@ -117,13 +117,34 @@ def under(base, p):
 # --- Planung (rein) ------------------------------------------------------------
 
 def _service_of(src, target, pbs_binds):
+    """Betroffene Dienste als Komma-Liste (ein Ziel kann zu BackupPC UND PBS gehoeren)."""
+    out = []
+    if (src.get("recovery") or "none") in ("topdir", "import"):
+        out.append("backuppc")
     for b in pbs_binds or []:
         b = (b or "").rstrip("/")
         if b and (under(b, target) or under(target, b)):
-            return "pbs"
-    if (src.get("recovery") or "none") in ("topdir", "import"):
-        return "backuppc"
-    return ""
+            out.append("pbs")
+            break
+    return ",".join(out)
+
+
+def _service_label(svc):
+    return ", ".join(SERVICE_LABEL.get(x, x) for x in (svc or "").split(",") if x)
+
+
+def _future_mount(ds, dataset):
+    """Einhaengepunkt, den ein noch fehlendes Dataset erben wuerde: vom naechsten
+    vorhandenen Vorfahren plus restliche Namensteile (Codex-Befund zu #22)."""
+    parts = dataset.split("/")
+    for k in range(len(parts) - 1, 0, -1):
+        anc = "/".join(parts[:k])
+        if anc in ds:
+            m = ds[anc].get("mnt") or ""
+            if not m.startswith("/"):
+                return None          # legacy/none: kein vererbter Einhaengepunkt
+            return m.rstrip("/") + "/" + "/".join(parts[k:])
+    return None
 
 
 def build_plan(sources, probe, rid, snapshot, cfg, mode):
@@ -152,13 +173,13 @@ def build_plan(sources, probe, rid, snapshot, cfg, mode):
             if not dataset or not rel:
                 problems.append(f"{dest}: relativer Pfad '{path}' ohne gültiges Dataset")
                 continue
-            mnt = (ds.get(dataset) or {}).get("mnt") or ("/" + dataset)
-            target = norm_abs(mnt.rstrip("/") + "/" + rel)
+            mnt = (ds.get(dataset) or {}).get("mnt") or _future_mount(ds, dataset) or ""
+            target = norm_abs(mnt.rstrip("/") + "/" + rel) if mnt.startswith("/") else None
         elif path:
             target = norm_abs(path)
         elif dataset:
-            mnt = (ds.get(dataset) or {}).get("mnt")
-            target = norm_abs(mnt) if mnt else norm_abs("/" + dataset)
+            mnt = (ds.get(dataset) or {}).get("mnt") or _future_mount(ds, dataset)
+            target = norm_abs(mnt) if mnt else None
         else:
             target = None
         if not target:
@@ -178,6 +199,9 @@ def build_plan(sources, probe, rid, snapshot, cfg, mode):
                 existed = False
         else:
             pi = paths.get(target) or {}
+            if pi.get("real") and pi["real"] != target:
+                problems.append(f"{dest}: {target} enthält eine symbolische Verknüpfung ({pi['real']})")
+                continue
             fs = pi.get("fs_source") or ""
             if pi.get("fs_type") != "zfs" or fs not in ds:
                 problems.append(f"{dest}: {target} liegt nicht auf einem ZFS-Dataset")
@@ -206,10 +230,10 @@ def build_plan(sources, probe, rid, snapshot, cfg, mode):
         if mode == "orig":
             if children:
                 problems.append(f"{dest}: unter {target} hängen weitere Datasets ({', '.join(children[:3])})")
-            if service == "backuppc" and not cfg.get("bpc_container"):
+            if "backuppc" in service.split(",") and not cfg.get("bpc_container"):
                 problems.append(f"{dest}: BackupPC-Container nicht konfiguriert (backuppc_container_name) – "
                                 "kann BackupPC nicht sicher stoppen")
-            if service == "pbs" and not cfg.get("pbs_vmid"):
+            if "pbs" in service.split(",") and not cfg.get("pbs_vmid"):
                 problems.append(f"{dest}: PBS-Container nicht konfiguriert (pbs_lxc_vmid)")
             if not existed:
                 notes.append(f"{dest}: {target} gibt es derzeit nicht – wird angelegt"
@@ -221,7 +245,7 @@ def build_plan(sources, probe, rid, snapshot, cfg, mode):
             "est_bytes": est,
         })
         rows.append({"dest": dest, "target": target, "side": side,
-                     "service": SERVICE_LABEL.get(service, service),
+                     "service": _service_label(service),
                      "size_gb": round(est / 1024 ** 3, 1) if est else None,
                      "exists": existed})
     tg = [i["target"] for i in items]
@@ -280,7 +304,8 @@ for p in req.get("paths", []):
         q = os.path.dirname(q)
     rc, s = run("findmnt", "-n", "-o", "SOURCE,FSTYPE,TARGET", "--target", q or "/")
     f = s.split() if rc == 0 else []
-    paths[p] = {"exists": os.path.lexists(p), "fs_source": f[0] if len(f) > 0 else "",
+    # realpath des Pfads (vorhandener Teil aufgeloest): Abweichung = symbolische Verknuepfung
+    paths[p] = {"exists": os.path.lexists(p), "real": os.path.realpath(p), "fs_source": f[0] if len(f) > 0 else "",
                 "fs_type": f[1] if len(f) > 1 else "", "fs_target": f[2] if len(f) > 2 else ""}
 out["paths"] = paths
 def binds(v):
