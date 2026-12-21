@@ -655,6 +655,12 @@ check_mounts() {
   for ((i = 0; i < N; i++)); do
     no_symlink "${I_TGT[$i]}" || return 1
     [[ "$ACTION" == side-orig ]] && { no_symlink "${I_SIDE[$i]}" || return 1; }
+    # Art von Quelle und Ziel muss passen (Codex-Befund zu #22: eine Datei in ein
+    # vorhandenes Verzeichnis gleichen Namens wuerde darin abgelegt)
+    case "${KINDS[$i]:-}" in
+      f) if [[ -d "${I_TGT[$i]}" ]]; then say "FEHLER: ${I_TGT[$i]} ist ein Verzeichnis, die Quelle eine Datei"; return 1; fi ;;
+      d) if [[ -e "${I_TGT[$i]}" && ! -d "${I_TGT[$i]}" ]]; then say "FEHLER: ${I_TGT[$i]} ist kein Verzeichnis, die Quelle schon"; return 1; fi ;;
+    esac
     # Umschalten liest aus der Nebenablage: sie muss eingehaengt sein, sonst
     # wuerde ein leerer Einhaengepunkt als Quelle das Ziel leeren.
     if [[ "$ACTION" == side-orig ]]; then
