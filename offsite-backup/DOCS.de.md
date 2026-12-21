@@ -79,6 +79,12 @@ Alle Felder werden in der HA-Oberfläche unter **Add-on → Konfiguration** eing
 | `mqtt_port` | MQTT-Broker Port | `1883` |
 | `mqtt_user` | MQTT-Benutzer | leer |
 | `mqtt_password` | MQTT-Passwort | leer |
+| `backuppc_container_name` | Docker-Container von BackupPC (Rückholung stoppt/startet ihn) | `backuppc` |
+| `backuppc_lxc_vmid` | LXC, in dem dieser Docker läuft (0 = Docker direkt auf dem ZFS-Host) | `0` |
+| `pbs_lxc_vmid` | PBS-Container (Rückholung des Datastores stoppt/startet den PBS darin) | `901` |
+| `pbs_datastore` | Name des PBS-Datastores (Funktionstest nach der Rückholung) | `NAS` |
+| `pbs_lxc_os_storage` | Storage für die Root-Disk eines neu angelegten PBS-Containers | `local-lvm` |
+| `pbs_lxc_hetzner_dump_path` | vzdump-Ablage (Pfad wie auf der Storage Box) | `ZPool/VMGuest/VMBackup/dump` |
 
 ### SSH-Keys eintragen
 
@@ -128,6 +134,65 @@ Das Dashboard ist über den HA-Sidebar-Eintrag "Offsite Backup" erreichbar (Ingr
 - Zeigt die letzten 100 Zeilen des Backup-Logs
 - Aktualisiert automatisch alle 30 Sekunden
 - Scrollt automatisch nach unten wenn man am Ende war
+
+### Offsite zurückholen-Karte
+
+Holt gesicherte Daten von der Storage Box zurück. Die Arbeit läuft wie das Backup
+losgelöst auf dem ZFS-Host (screen-Session `offsite-restore`, Offsite-Key nur im
+RAM), mit Fortschritt, Protokoll und Fortsetzung nach Unterbrechung.
+
+1. **Stand** wählen: aktueller Stand oder ein Storage-Box-Snapshot.
+2. **Quellen** wählen (aus `backup_sources`).
+3. **Ziel** wählen und **Vorschau** prüfen:
+   - **Nebenablage** – neues Dataset `<pool>/OffsiteRestore/<id>`; am Bestand ändert
+     sich nichts, keine Dienste betroffen. Zum Prüfen, für einzelne Dateien oder als
+     Zwischenschritt vor dem Umschalten.
+   - **Originalort** – Bestätigung mit `ÜBERSCHREIBEN`. Ablauf: Backup-Sperre setzen →
+     betroffene Dienste stoppen und prüfen → Sicherungs-Snapshot `@pre_restore_<id>`
+     jedes betroffenen Datasets → Übertragung als exakter Spiegel (`--delete`) →
+     Dienste starten und prüfen → Sperre aufheben.
+
+Danach erscheint die Rückholung in der Liste mit den passenden Schritten:
+**Fortsetzen** (nach Fehler/Abbruch), **Umschalten** (vollständige Nebenablage an den
+Originalort, Bestätigung `UMSCHALTEN`), **Zurückrollen** (Stand vor der Rückholung aus
+dem Sicherungs-Snapshot, `ZURÜCKROLLEN`), **Aufräumen** (Nebenablage und
+Sicherungs-Snapshots löschen, `LÖSCHEN`) und **Sperre aufheben** (`FREIGEBEN`).
+
+Sicherheitsregeln:
+- Kein Backup während einer Rückholung. Solange eine Rückholung an den Originalort
+  nicht vollständig ist, bleibt das Offsite-Backup gesperrt – sonst würde ein Lauf
+  den halben Stand zur Storage Box spiegeln. Fortsetzen oder zurückrollen hebt die
+  Sperre auf; „Sperre aufheben" nur, wenn der jetzige Stand bewusst übernommen wird.
+- Ein vorhandener Sicherungs-Snapshot wird nie ersetzt (auch nicht beim Fortsetzen).
+- Unter dem Ziel dürfen keine weiteren Datasets hängen; Ziele dürfen sich nicht überlappen.
+- Läuft ein Dienst vorher nicht, bleibt er aus (kein Funktionstest). Lässt sich der
+  Zustand eines Dienstes nicht feststellen, startet nichts.
+- Funktionstests: BackupPC antwortet auf `BackupPC_serverMesg status info`; PBS kennt
+  den Datastore, sieht Sicherungen, und die kleinste Sicherung besteht eine Prüfung (verify).
+- Ein Ort, den es vor der Rückholung nicht gab, bleibt beim Zurückrollen stehen
+  (wird gemeldet).
+
+Dienste werden so zugeordnet: Quellen mit `recovery: topdir/import` gehören zu
+BackupPC (`backuppc_container_name`, bei Docker in einem LXC zusätzlich
+`backuppc_lxc_vmid`); Quellen, die der PBS-Container (`pbs_lxc_vmid`) einbindet,
+gehören zum PBS (`pbs_datastore`).
+
+### PBS-Server wiederherstellen-Karte
+
+Legt den PBS-Container aus einer vzdump-Datei neu an, die auf dem ZFS-Host liegt
+(Ablage: `pbs_lxc_hetzner_dump_path`, Pfad wie auf der Storage Box). Nur auf eine
+freie VMID (clusterweit geprüft, kein `--force`). Läuft der ursprüngliche PBS
+(`pbs_lxc_vmid`) noch, wird der neue Container angelegt, aber nicht gestartet –
+gleiche IP und gleicher Datastore.
+
+### Nach einem Totalverlust (Reihenfolge)
+
+1. ZFS-Host neu aufsetzen, Pool und `authorized_keys` einrichten, Add-on verbinden.
+2. **Offsite zurückholen → Originalort**: die Quelle mit der vzdump-Ablage (z. B. `ZPool/VMGuest`)
+   und den PBS-Datastore (z. B. `ZPool/PBS/NAS`). Fehlende Datasets werden angelegt.
+3. **PBS-Server wiederherstellen** aus der neuesten vzdump-Datei (VMID wie vorher).
+4. Übrige Gäste (z. B. den Docker-Host mit BackupPC) aus dem PBS wiederherstellen.
+5. **Offsite zurückholen → Originalort** für BackupPC (Pool, Konfiguration, Home, ssh_config).
 
 ---
 

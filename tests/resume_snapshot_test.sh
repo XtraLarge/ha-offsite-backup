@@ -149,9 +149,9 @@ out="$(run "$SRC_2" 'resume_init >/dev/null; echo "R=$RESUME N=$(resume_done_cou
 # 6d) Verzeichnis nicht anlegbar (z. B. Nicht-root-User, Codex-Befund PR #18):
 #     Lauf geht ohne Fortsetzung weiter statt abzubrechen
 : > "$WORK/blocker"
-out="$(STUB_DIR="$WORK" PATH="$WORK:$PATH" SOURCES_JSON="$SRC_A" RESUME_DIR="$WORK/blocker/sub" \
+out="$(TMPDIR="$WORK" STUB_DIR="$WORK" PATH="$WORK:$PATH" SOURCES_JSON="$SRC_A" RESUME_DIR="$WORK/blocker/sub" \
   bash -c "set -euo pipefail; source '$LIB'; resume_init; echo \"R=\$RESUME\"" 2>&1 | tail -n 1)"
-warn="$(STUB_DIR="$WORK" PATH="$WORK:$PATH" SOURCES_JSON="$SRC_A" RESUME_DIR="$WORK/blocker/sub" \
+warn="$(TMPDIR="$WORK" STUB_DIR="$WORK" PATH="$WORK:$PATH" SOURCES_JSON="$SRC_A" RESUME_DIR="$WORK/blocker/sub" \
   bash -c "set -euo pipefail; source '$LIB'; resume_init" 2>&1 | grep -c 'nicht beschreibbar' || true)"
 [[ "$out" == "R=0" && "$warn" == "1" ]] && ok verzeichnis "nicht beschreibbares Verzeichnis: Warnung, Lauf geht weiter" \
   || bad verzeichnis "erhalten '$out' / Warnungen $warn"
