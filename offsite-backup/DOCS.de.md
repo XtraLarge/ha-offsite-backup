@@ -146,6 +146,7 @@ Das Dashboard ist über den HA-Sidebar-Eintrag "Offsite Backup" erreichbar (Ingr
 3. Alte `pre_rsync_*`-Snapshots löschen
 4. Für jede Quelle mit `snapshot: true` einen ZFS-Snapshot erstellen: `<dataset>@pre_rsync_YYYY-MM-DD_HH-MM-SS`
 5. Für **jede** Quelle aus `backup_sources` ein rsync an `<offsite_path>/<dest>/` (mit bis zu 5 Retries; `parallel: true` überträgt große Pools in Shards)
+   Bei `snapshot: true` begrenzt `path` die Kopie auf einen Unterordner des Datasets (absolut unter dem Mountpoint oder relativ). Enthält der kopierte Bereich Unter-Datasets, bricht der Lauf vor dem ersten Snapshot ab (sie wären im Snapshot leer).
 6. ZFS-Snapshots wieder löschen
 7. Storage-Box-Snapshot via API erstellen (`Snap_YYYY-MM-DD`)
 

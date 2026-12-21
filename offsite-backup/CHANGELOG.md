@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.18.0 - 2026-12-21
+
+### Neu
+- **Snapshot-Quellen koennen auf einen Unterordner begrenzt werden.** Bei
+  `snapshot: true` legt `path` jetzt fest, welcher Ordner des Datasets aus dem
+  Snapshot kopiert wird: absolut unter dem Mountpoint (`/ZPool/PBS/NAS`) oder
+  relativ dazu (`PBS/NAS`). Ohne `path` bleibt alles wie bisher (ganzes
+  Dataset). Anlass: Der PBS-Datastore lag im Wurzel-Dataset und wurde deshalb
+  ohne Snapshot live kopiert; lief dabei ein PBS-Backup oder eine GC, war die
+  Offsite-Kopie nicht stimmig. Jetzt: `dataset: ZPool`, `path: /ZPool/PBS/NAS`,
+  `snapshot: true` - der PBS laeuft weiter, die Kopie ist konsistent.
+
+### Sicherheit
+- **Abbruch, wenn eine Snapshot-Quelle Unter-Datasets enthaelt.** Sie
+  erscheinen im Snapshot des Eltern-Datasets als leere Ordner; rsync
+  `--delete` haette ihre Daten am Ziel geloescht. Geprueft wird fuer alle
+  Snapshot-Quellen vor dem ersten Snapshot, ebenso ein ungueltiger `path`
+  (ausserhalb des Mountpoints, `..`). Test: `tests/snapshot_path_test.sh`.
+
 ## 1.17.0 - 2026-12-17
 
 ### Geaendert
