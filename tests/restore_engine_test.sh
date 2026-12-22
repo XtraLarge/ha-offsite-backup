@@ -511,6 +511,22 @@ else
   echo "[SKIP] Eigentuemer-Tests brauchen root"
 fi
 
+# 30) Gruppierte Teile (1.20): sehr grosse Verzeichnisse werden nach dem ersten
+#     Byte gruppiert (hier schon ab 2 Geschwistern: cpool/00 + cpool/01 -> cpool/0*).
+#     Teilfehler, Fortsetzung und Spiegel muessen wie ungruppiert funktionieren.
+reset_world
+mkdir -p "$T/mnt/ZPool/BackupPC/cpool/00/old"; echo x > "$T/mnt/ZPool/BackupPC/cpool/00/old/f"
+P9="$(plan "$ID2" "" | jq '.items |= [.[0]]')"
+rc=$(export SHARD_GROUP_MIN=2 FAIL_MATCH="/ZPool/BackupPC/cpool/"; rc_of "$ID2" box-orig "$P9")
+check "Gruppen: Fehler im Gruppen-Teil -> rc=3" [ "$rc" = 3 ] || showlog 20
+check "Gruppen: gemeldet, Teil-Bezeichnung im Protokoll" bash -c 'grep -q "2 Teile mit 2 Streams (1 davon gruppiert)" "$T/out.log" && grep -q "cpool/0\*" "$T/out.log"'
+check "Gruppen: nur der fertige Teil vermerkt" bash -c \
+  'grep -rqx "pc/host1" "$T/state/'"$ID2"'/done-box-orig/" && ! grep -rqx "cpool//0" "$T/state/'"$ID2"'/done-box-orig/"'
+rc=$(export SHARD_GROUP_MIN=2; rc_of "$ID2" box-orig "$P9")
+check "Gruppen: Fortsetzung rc=0" [ "$rc" = 0 ] || showlog 20
+check "Gruppen: Originalort = Box (auch Loeschung innerhalb der Gruppe)" same "$BOX/ZPool/BackupPC" "$T/mnt/ZPool/BackupPC"
+check "Gruppen: Fortsetzung uebertraegt nur den offenen Teil" bash -c 'grep -q "Teil fertig: cpool/0\*" "$T/out.log" && ! grep -q "Teil fertig: pc/host1" "$T/out.log"'
+
 echo
 if (( FAILS > 0 )); then echo "$FAILS Fehler"; exit 1; fi
 echo "Alle Pruefungen bestanden"
