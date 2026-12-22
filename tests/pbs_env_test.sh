@@ -173,7 +173,7 @@ reset_world() {
   echo "geheim" > "$T/pve/priv/storage/PBS-MAIN.pw"
   echo '[{"id":"job-901","vmid":"901"},{"id":"backup-alle-pbs","all":1,"exclude":"901"}]' > "$T/jobs.json"
   printf 'ZPool\t%s\nZPool/OffsiteRestore/%s\t%s\n' "$Z" "$RID" "$Z/OffsiteRestore/$RID" > "$T/mounts"
-  jq -n --arg s "$SIDE" --arg id "$RID" '{id:$id, items:[{dest:"ZPool/PBS/NAS", side:$s, service:"pbs"}]}' > "$T/state/$RID/plan.json"
+  jq -n --arg s "$SIDE" --arg id "$RID" --arg t "$Z/PBS/NAS" '{id:$id, items:[{dest:"ZPool/PBS/NAS", target:$t, side:$s, service:"pbs"}]}' > "$T/state/$RID/plan.json"
   : > "$T/state/$RID/side-complete"
 }
 
@@ -263,6 +263,25 @@ refuse "Nebenablage ueberschneidet Einbindung des PBS" 'sed -i "s#^lxc.mount.ent
 refuse "vzdump eines anderen Gasts" 'cp "$DUMP" "$T/dump/vzdump-lxc-902-2026_12_21-00_00_01.tar.zst"; export E_DUMP="$T/dump/vzdump-lxc-902-2026_12_21-00_00_01.tar.zst"'; unset E_DUMP
 refuse "Vorlage nicht eindeutig" 'printf "\npbs: PBS-ZWEI\n\tdatastore NAS\n\tusername x@pbs\n" >> "$T/pve/storage.cfg"'
 refuse "ungueltige Rueckhol-ID" 'export E_ID="../x"'; unset E_ID
+
+# 4b) Quelle enthaelt den Datenspeicher (dest ZPool/PBS, Datenspeicher unter NAS,
+#     wie in der mitgelieferten Konfiguration, Codex-Befund zu #25)
+reset_world
+OUTER="$Z/OffsiteRestore/$RID/ZPool/PBS"
+jq -n --arg s "$OUTER" --arg id "$RID" --arg t "$Z/PBS" '{id:$id, items:[{dest:"ZPool/PBS", target:$t, side:$s, service:"pbs"}]}' > "$T/state/$RID/plan.json"
+mkdir -p "$OUTER/anderes"
+rc=$(export E_SIDE="$OUTER"; rc_of start)
+check "Quelle mit Datenspeicher darin: rc=0" [ "$rc" = 0 ] || showlog 12
+check "  ... eingebunden wird genau der Datenspeicher (NAS)" grep -qx "mp0: $SIDE,mp=/PBS/NAS" "$C9"
+check "  ... Zustand: Quelle und Datenspeicher vermerkt" bash -c 'jq -e --arg o "$2" --arg s "$3" ".state.side == \$o and .state.dsside == \$s" <<<"$1" >/dev/null' _ "$(result)" "$OUTER" "$SIDE"
+run stop
+# Datenspeicher laut Sicherung (NAS) fehlt in der Nebenablage, ein anderer ist da
+reset_world
+jq -n --arg s "$OUTER" --arg id "$RID" --arg t "$Z/PBS" '{id:$id, items:[{dest:"ZPool/PBS", target:$t, side:$s, service:"pbs"}]}' > "$T/state/$RID/plan.json"
+mv "$SIDE" "$OUTER/ANDERER"
+rc=$(export E_SIDE="$OUTER"; rc_of start)
+check "falscher Datenspeicher in der Nebenablage: rc=2, zurueckgebaut" bash -c \
+  '[ "$1" = 2 ] && grep -q "liegt nicht in der Nebenablage" "$2" && [ ! -e "$3" ] && [ ! -e "$4/pbs-env.json" ]' _ "$rc" "$T/out.log" "$C9" "$T/state"
 
 # 5) Fremder Container auf der VMID: nie loeschen
 reset_world
