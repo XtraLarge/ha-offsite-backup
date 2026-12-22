@@ -216,7 +216,7 @@ gleiche IP und gleicher Datastore.
 2. Offsite-API-Token validieren
 3. Alte `pre_rsync_*`-Snapshots löschen
 4. Für jede Quelle mit `snapshot: true` einen ZFS-Snapshot erstellen: `<dataset>@pre_rsync_YYYY-MM-DD_HH-MM-SS`
-5. Für **jede** Quelle aus `backup_sources` ein rsync an `<offsite_path>/<dest>/` (mit bis zu 5 Retries; `parallel: true` überträgt große Pools in Shards)
+5. Für **jede** Quelle aus `backup_sources` ein rsync an `<offsite_path>/<dest>/` (mit bis zu 5 Retries; `parallel: true` überträgt große Pools in Shards: je Verzeichnis der Tiefe 2 ein Teil; hat ein Verzeichnis 1024 oder mehr Unterverzeichnisse – etwa `.chunks` im PBS-Datenspeicher mit 65536 –, werden sie nach dem ersten Zeichen zu Teilen gruppiert, sonst kostet jeder winzige Teil eine eigene Verbindung. Die BackupPC-Pool-Härtung `--chmod=Fo-x` gilt nur für einen Baum mit `cpool/` und `pc/`)
    Bei `snapshot: true` begrenzt `path` die Kopie auf einen Unterordner des Datasets (absolut unter dem Mountpoint oder relativ). Enthält der kopierte Bereich Unter-Datasets, bricht der Lauf vor dem ersten Snapshot ab (sie wären im Snapshot leer).
 6. ZFS-Snapshots wieder löschen
 7. Storage-Box-Snapshot via API erstellen (`Snap_YYYY-MM-DD`)

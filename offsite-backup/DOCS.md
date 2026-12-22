@@ -206,7 +206,7 @@ exists, the new container is created but not started (same IP, same datastore).
 2. Validate the offsite API token
 3. Delete old `pre_rsync_*` snapshots
 4. For each source with `snapshot: true`, create a ZFS snapshot: `<dataset>@pre_rsync_YYYY-MM-DD_HH-MM-SS`
-5. For **each** source in `backup_sources`, one rsync to `<offsite_path>/<dest>/` (with up to 5 retries; `parallel: true` transfers large pools in shards)
+5. For **each** source in `backup_sources`, one rsync to `<offsite_path>/<dest>/` (with up to 5 retries; `parallel: true` transfers large pools in shards: one per depth-2 directory; a directory with 1024 or more subdirectories – such as `.chunks` in a PBS datastore with 65536 – is split into groups by first character instead, otherwise every tiny shard would cost its own connection. The BackupPC pool hardening `--chmod=Fo-x` only applies to a tree with `cpool/` and `pc/`)
    With `snapshot: true`, `path` limits the copy to a sub-folder of the dataset (absolute below the mountpoint or relative). If the copied area contains child datasets, the run aborts before the first snapshot (they would be empty in the snapshot).
 6. Delete the ZFS snapshots again
 7. Create a storage-box snapshot via API (`Snap_YYYY-MM-DD`)

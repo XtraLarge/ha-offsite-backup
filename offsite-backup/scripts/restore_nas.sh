@@ -304,6 +304,39 @@ src_dirs12() {
   rm -f "$out.raw"
 }
 
+# >>> Shard-Gruppen (wortgleich in backup_nas.sh und restore_nas.sh, geprueft
+# von tests/shard_group_test.sh)
+# Teile = Verzeichnisse der Tiefe 2 ("a/b"). Hat ein Verzeichnis der Tiefe 1
+# sehr viele Unterverzeichnisse (PBS: .chunks/0000 ... ffff = 65536), wird nach
+# dem ersten Byte des Namens gruppiert: "a//c" steht fuer alle a/c*. Sonst
+# kostet jeder winzige Teil eine eigene ssh-Verbindung und der Lauf wird
+# langsamer statt schneller. "//" kommt in einem echten Pfad nicht vor, die
+# Schluessel bleiben so eindeutig.
+SHARD_GROUP_MIN="${SHARD_GROUP_MIN:-1024}"
+[[ "$SHARD_GROUP_MIN" =~ ^[0-9]+$ ]] || SHARD_GROUP_MIN=1024
+group_shards() {   # stdin: "a/b" je Zeile; stdout: Teile ("a/b" oder "a//c")
+  LC_ALL=C awk -v min="$SHARD_GROUP_MIN" '
+    { i = index($0, "/"); if (i < 2 || i == length($0)) next
+      if (index(substr($0, i + 1), "/")) next
+      n[substr($0, 1, i - 1)]++; L[++c] = $0 }
+    END { for (k = 1; k <= c; k++) {
+            i = index(L[k], "/"); p = substr(L[k], 1, i - 1)
+            if (min > 0 && n[p] >= min) {
+              g = p "//" substr(L[k], i + 1, 1)
+              if (!(g in s)) { s[g] = 1; print g }
+            } else print L[k] } }'
+}
+# rsync-Filter fuer einen Gruppen-Teil "a//c" (uebertragen wird a/ nach a/):
+# nur Verzeichnisse, deren Name mit c beginnt, samt Inhalt. Dateien direkt in
+# a/ und alle anderen Verzeichnisse bleiben unberuehrt, auch von --delete
+# (die Dateien uebernimmt der Struktur-Pass).
+shard_filters() {   # $1 = c (ein Byte); stdout: Optionen, je Zeile eine
+  local c="$1"
+  case "$c" in '*'|'?'|'['|"\\") c="\\$c" ;; esac
+  printf '%s\n' -f "+ /$c*/" -f "+ /$c*/**" -f '- *'
+}
+# <<< Shard-Gruppen
+
 # --- rsync -------------------------------------------------------------------
 # "- /.zfs": das ZFS-Snapshot-Verzeichnis eines Dataset-Wurzelverzeichnisses
 # weder senden noch im Ziel loeschen (bei snapdir=visible sonst Snapshots
@@ -389,11 +422,12 @@ transfer_item() {
     done_mark "$key" "__item__"; return 0
   fi
 
-  # Parallel: Tiefe-2-Verzeichnisse als Teile, wie beim Backup.
+  # Parallel: Teile wie beim Backup (Tiefe 2, sehr grosse Verzeichnisse
+  # gruppiert, siehe group_shards).
   local dirs=() shards=() d lst="$RUNDIR/dirs.$$"
   src_dirs12 "$src" "$lst" || return 1
   mapfile -t dirs < "$lst"; rm -f "$lst"
-  for d in "${dirs[@]}"; do [[ "$d" == */* ]] && shards+=("$d"); done
+  mapfile -t shards < <(for d in "${dirs[@]}"; do [[ "$d" == */* ]] && printf '%s\n' "$d"; done | LC_ALL=C sort | group_shards)
   # Im Ziel vorhandene, in der Quelle fehlende Verzeichnisse der Tiefe 1/2
   # entfernen. Der Struktur-Pass kann sie nicht loeschen, weil ihr Inhalt
   # ausgeschlossen ist (Teile uebernehmen ihn).
@@ -412,18 +446,30 @@ transfer_item() {
       rm -rf --one-file-system -- "${dst:?}/$extra"
     fi
   done < <(find "$dst" -mindepth 1 -maxdepth 2 -type d -printf '%P\n')
-  say "[$((i+1))/$N] ${I_DEST[$i]}: Struktur-Pass, dann ${#shards[@]} Teile mit $JOBS Streams"
+  local groups=0 gmsg=""
+  for d in ${shards[@]+"${shards[@]}"}; do [[ "$d" == *//* ]] && groups=$(( groups + 1 )); done
+  if (( groups > 0 )); then gmsg=" ($groups davon gruppiert)"; fi
+  say "[$((i+1))/$N] ${I_DEST[$i]}: Struktur-Pass, dann ${#shards[@]} Teile mit $JOBS Streams$gmsg"
   run_rsync "${I_DEST[$i]} (Struktur)" "$src/" "$dst/" --delete -f '- /*/*/**' ${own[@]+"${own[@]}"} || return 1
   local rc_dir; rc_dir="$(mktemp -d "$RUNDIR/shards.XXXXXX")"
-  local total="${#shards[@]}" n=0 sh
-  for sh in "${shards[@]}"; do
+  local total="${#shards[@]}" n=0 sh s_from s_to s_lbl g_a g_c flt=()
+  for sh in ${shards[@]+"${shards[@]}"}; do
     n=$(( n + 1 ))
     if is_done "$key" "$sh"; then continue; fi
+    s_from="$src/$sh/"; s_to="$dst/$sh/"; s_lbl="$sh"; flt=()
+    if [[ "$sh" == *//* ]]; then
+      g_a="${sh%%//*}"; g_c="${sh#*//}"
+      if ! valid_rel "$g_a" || [[ -z "$g_c" || "$g_c" == */* ]]; then
+        say "FEHLER: ungueltiger Teil: $sh"; rm -rf "$rc_dir"; return 1
+      fi
+      s_from="$src/$g_a/"; s_to="$dst/$g_a/"; s_lbl="$g_a/$g_c*"
+      mapfile -t flt < <(shard_filters "$g_c")
+    fi
     while (( $(jobs -rp | wc -l) >= JOBS + 0 )); do wait -n 2>/dev/null || true; done
     (
-      if run_rsync "${I_DEST[$i]}/$sh" "$src/$sh/" "$dst/$sh/" --delete ${own[@]+"${own[@]}"}; then
+      if run_rsync "${I_DEST[$i]}/$s_lbl" "$s_from" "$s_to" --delete ${flt[@]+"${flt[@]}"} ${own[@]+"${own[@]}"}; then
         done_mark "$key" "$sh"
-        say "  Teil fertig: $sh"
+        say "  Teil fertig: $s_lbl"
       else
         : > "$rc_dir/fail.$BASHPID"
       fi
