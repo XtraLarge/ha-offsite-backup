@@ -95,7 +95,7 @@ conf_file() { printf '%s/lxc/%s.conf' "$PVE_DIR" "$1"; }
 conf_main() { awk '/^\[/{exit} {print}' "$(conf_file "$1")" 2>/dev/null; }
 conf_get() { conf_main "$1" | awk -v k="$2:" '$1 == k { sub(/^[^:]*:[ \t]*/, ""); print; exit }'; }
 # Container der Pruefumgebung: Konfiguration auf diesem Knoten mit unserer Marke.
-ours() { [[ -f "$(conf_file "$VMID")" ]] && conf_get "$VMID" tags | tr ';, ' '\n\n\n' | grep -qx "$MARK"; }
+ours() { [[ -f "$(conf_file "$VMID")" ]] && grep -qx "$MARK" <<<"$(conf_get "$VMID" tags | tr ';, ' '\n\n\n')"; }
 ct_status() { "$PCT" status "$VMID" 2>/dev/null | awk '{print $2}'; }
 vmid_used() {   # 0 belegt, 1 frei; Abbruch, wenn nicht pruefbar
   local js
@@ -242,7 +242,7 @@ ensure_excluded() {
   js="$("$PVESH" get /cluster/backup --output-format json 2>/dev/null)" || die "Sicherungsjobs nicht lesbar"
   while IFS=$'\t' read -r id ex; do
     [[ -n "$id" ]] || continue
-    if tr ', ' '\n\n' <<<"$ex" | grep -qx "$VMID"; then continue; fi
+    if grep -qx "$VMID" <<<"$(tr ', ' '\n\n' <<<"$ex")"; then continue; fi
     say "Sicherungsjob $id: VMID $VMID wird ausgenommen"
     "$PVESH" set "/cluster/backup/$id" --exclude "${ex:+$ex,}$VMID" >/dev/null 2>&1 || die "Sicherungsjob $id nicht aenderbar"
   done < <(jq -r '.[] | select(.all == 1 or .all == "1" or .all == true) | [.id, (.exclude // "")] | @tsv' <<<"$js")
