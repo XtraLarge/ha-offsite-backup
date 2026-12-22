@@ -188,6 +188,19 @@ if ! flock -w "${RESTORE_LOCK_WAIT:-120}" 9; then die $EX_BUSY "ein Offsite-Back
 if "$PGREP" -f '/dev/shm/offsite-backup/backup_nas.sh' >/dev/null 2>&1; then
   die $EX_BUSY "ein Offsite-Backup laeuft – Rueckholung erst danach"
 fi
+# Arbeitet die PBS-Pruefumgebung (pbs_env_nas.sh) auf der Nebenablage dieser
+# Rueckholung, darf die Nebenablage weder neu befuellt noch umgeschaltet noch
+# geloescht werden. Ein unlesbarer Zustand sperrt ebenfalls.
+ENV_STATE="$STATE_ROOT/pbs-env.json"
+if [[ -e "$ENV_STATE" ]]; then
+  env_id="$(jq -r '.id // ""' "$ENV_STATE" 2>/dev/null)" || env_id="?"
+  if [[ "$env_id" == "$ID" || "$env_id" == "?" ]]; then
+    case "$ACTION" in
+      box-side|side-orig|cleanup)
+        die $EX_PRE "die PBS-Pruefumgebung arbeitet auf der Nebenablage von $ID – zuerst die Pruefumgebung beenden" ;;
+    esac
+  fi
+fi
 
 SDIR="$STATE_ROOT/$ID"
 PLAN="$SDIR/plan.json"

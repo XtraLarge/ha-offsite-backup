@@ -191,6 +191,35 @@ freie VMID (clusterweit geprüft, kein `--force`). Läuft der ursprüngliche PBS
 (`pbs_lxc_vmid`) noch, wird der neue Container angelegt, aber nicht gestartet –
 gleiche IP und gleicher Datastore.
 
+### PBS-Prüfumgebung-Karte
+
+Ein vorübergehender PBS, der auf der **Offsite-Kopie** des Datenspeichers arbeitet –
+zum Prüfen, ob die Kopie vollständig und lesbar ist, und um einzelne Gäste daraus
+wiederherzustellen, ohne den echten PBS anzufassen.
+
+1. Unter **Offsite zurückholen** den PBS-Datenspeicher (z. B. `ZPool/PBS/NAS`) in eine
+   **Nebenablage** holen – aktueller Stand oder ein Storage-Box-Snapshot.
+2. **Prüfumgebung starten**: Container 9901 entsteht aus der neuesten vzdump-Sicherung
+   des PBS (`pbs_lxc_vmid`). Vor dem ersten Start werden alle Einbindungen und rohen
+   LXC-Einträge aus der Sicherung entfernt; eingebunden wird nur die Nebenablage (das
+   wird vor dem Start geprüft). Netz per DHCP, kein Autostart, Datenspeicher im
+   Wartungsmodus *nur lesen*, keine GC-, Prune-, Verify- oder Sync-Jobs, keine
+   Update-Meldungen. Die VMID wird dauerhaft aus allen Sicherungsjobs „alle Gäste“
+   ausgenommen.
+3. In Proxmox erscheint der Speicher **PBS-OFFSITE** (Benutzer, Namespace und
+   Anmeldedaten wie beim echten PBS-Speicher). Sicherungen lassen sich dort durchsehen
+   und **auf eine freie VMID** wiederherstellen. Die PBS-Oberfläche ist unter der
+   angezeigten Adresse erreichbar.
+4. **Alle Sicherungen prüfen** startet im Prüf-PBS eine Verifikation des ganzen
+   Datenspeichers (`--ignore-verified false`, liest jeden Chunk; dauert Stunden).
+5. **Beenden** entfernt den Speicher PBS-OFFSITE und löscht den Container. Die
+   Nebenablage bleibt, bis sie unter „Offsite zurückholen“ aufgeräumt wird.
+
+Solange die Prüfumgebung läuft, lässt sich ihre Nebenablage weder neu befüllen noch
+umschalten noch aufräumen. Gelöscht wird nur ein Container mit der Marke
+`offsite-pruefung`, entfernt nur ein Speicher, den die Prüfumgebung angelegt hat.
+Scheitert der Start, wird alles Angelegte wieder entfernt.
+
 ### Nach einem Totalverlust (Reihenfolge)
 
 1. ZFS-Host neu aufsetzen, Pool und `authorized_keys` einrichten, Add-on verbinden.

@@ -45,6 +45,9 @@ DS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*(/[A-Za-z0-9_.:-]+)*$")
 
 ACTIONS = ("box-side", "box-orig", "side-orig", "undo", "cleanup")
 REMOTE_ACTIONS = ("box-side", "box-orig")
+# Aktionen, die die Nebenablage neu befuellen, lesen oder loeschen: gesperrt,
+# solange die PBS-Pruefumgebung darauf arbeitet (wie in restore_nas.sh).
+ENV_BLOCKED_ACTIONS = ("box-side", "side-orig", "cleanup")
 ACTION_LABEL = {
     "box-side": "Offsite -> Nebenablage",
     "box-orig": "Offsite -> Originalort",
@@ -402,7 +405,8 @@ if os.path.isdir(ROOT):
         sides = sorted({i.get("side_dataset", "") for i in plan.get("items", [])} - {""})
         side_used = sum(ds[x]["used"] for x in sides if x in ds)
         rest.append({"id": rid, "snapshot": plan.get("snapshot", ""),
-                     "items": [{"dest": i.get("dest"), "target": i.get("target"), "service": i.get("service", "")}
+                     "items": [{"dest": i.get("dest"), "target": i.get("target"), "service": i.get("service", ""),
+                                "side": i.get("side", "")}
                                for i in plan.get("items", [])],
                      "last": last, "history": hist,
                      "side_complete": os.path.exists(d + "/side-complete"),
@@ -410,6 +414,15 @@ if os.path.isdir(ROOT):
                      "snapshots": [x for x in snaps if x.endswith("@pre_restore_" + rid)],
                      "blocked": out["block"].split(" ")[0] == rid if out["block"] else False})
 out["restores"] = rest
+# PBS-Pruefumgebung (pbs_env_nas.sh): arbeitet sie auf einer Nebenablage?
+pe = rd(ROOT + "/pbs-env.json")
+if pe is None:
+    out["pbs_env"] = None
+else:
+    try:
+        out["pbs_env"] = json.loads(pe)
+    except ValueError:
+        out["pbs_env"] = {"id": "?", "phase": "unlesbar"}
 print(json.dumps(out))
 '''
 
@@ -618,6 +631,10 @@ def _start_locked(action, rid, dests, snapshot):
         return False, "Es läuft bereits eine Rückholung"
     if pr.get("backup_screen") or pr.get("backup_proc"):
         return False, "Ein Offsite-Backup läuft – Rückholung erst danach"
+    env = pr.get("pbs_env") or {}
+    if env and env.get("id") in (rid, "?") and action in ENV_BLOCKED_ACTIONS:
+        return False, (f"Die PBS-Prüfumgebung arbeitet auf der Nebenablage von {rid} – "
+                       "zuerst die Prüfumgebung beenden")
     run = pr.get("run") or {}
     if run.get("rundir"):
         _finalize_locked(pr)  # Rest des letzten Laufs archivieren (Sperre gehalten)
@@ -805,6 +822,7 @@ def state(force=False):
             "block": pr.get("block", ""),
             "backup_running": bool(pr.get("backup_screen") or pr.get("backup_proc")),
             "restores": pr.get("restores", []),
+            "pbs_env": pr.get("pbs_env"),
             "confirm": CONFIRM, "labels": ACTION_LABEL,
         }
     _cache.update(ts=now, val=val)

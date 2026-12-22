@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.21.0 - 2026-12-22
+
+### Neu
+- **PBS-Prüfumgebung auf der Offsite-Kopie.** Neue Karte: ein vorübergehender
+  PBS (Container 9901 aus der neuesten vzdump-Sicherung des PBS) arbeitet auf der
+  Nebenablage einer Rückholung des PBS-Datenspeichers – nur lesend, ohne Jobs,
+  per DHCP im Netz. In Proxmox erscheint er als Speicher `PBS-OFFSITE` zum
+  Durchsehen und Wiederherstellen; „Alle Sicherungen prüfen“ verifiziert die ganze
+  Kopie. Beenden entfernt Speicher und Container. Sicherheitsregeln: nie der echte
+  Datenspeicher (Einbindungen aus der Sicherung werden vor dem ersten Start entfernt
+  und geprüft), nur freie VMID, die VMID ist aus „alle Gäste“-Sicherungsjobs
+  ausgenommen, gelöscht/entfernt wird nur Eigenes, Rückbau bei gescheitertem Start.
+- Solange die Prüfumgebung läuft, lässt sich ihre Nebenablage weder neu befüllen
+  noch umschalten noch aufräumen (Add-on und Rückhol-Skript prüfen das).
+
 ## 1.20.0 - 2026-12-22
 
 ### Neu
