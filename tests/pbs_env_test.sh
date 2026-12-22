@@ -57,7 +57,7 @@ case "$cmd" in
     ev "mount $v"; echo "mounted CT $v in '$T/rootfs/$v'"; exit 0 ;;
   unmount) ev "unmount $1"; exit 0 ;;
   start)
-    v="$1"; f="$(cf "$v")"
+    v="$1"; f="$(cf "$v")"; mkdir -p "$T/lxcrun/$v/passthrough"; : > "$T/lxcrun/$v/rules.seccomp"
     ev "start $v lxc=$(grep -c '^lxc\.' "$f") mp=$(grep '^mp0:' "$f" | cut -d' ' -f2-) onboot=$(grep '^onboot:' "$f" | cut -d' ' -f2)"
     echo running > "$T/ct.$v"; exit 0 ;;
   stop|shutdown) echo stopped > "$T/ct.$1"; ev "$cmd $1"; exit 0 ;;
@@ -154,7 +154,7 @@ SIDE="$Z/OffsiteRestore/$RID/ZPool/PBS/NAS"
 DUMP="$T/dump/vzdump-lxc-901-2026_12_21-00_00_01.tar.zst"
 
 reset_world() {
-  rm -rf "${T:?}/pve" "$T/state" "$T/rootfs" "$T/tpl-rootfs" "$Z" "$T/dump" "$T"/ct.* "$T/events" "$T/extra_vmids" \
+  rm -rf "${T:?}/pve" "$T/state" "$T/rootfs" "$T/lxcrun" "$T/tpl-rootfs" "$Z" "$T/dump" "$T"/ct.* "$T/events" "$T/extra_vmids" \
          "$T/restore_running" "$T/verify.args" "$T/vstatus" "$T/inode.before"
   mkdir -p "$T/pve/lxc" "$T/pve/priv/storage" "$T/state/$RID" "$SIDE/.chunks/0000" "$Z/PBS/NAS/.chunks" "$T/dump" \
            "$T/tpl-rootfs/etc/proxmox-backup"
@@ -179,7 +179,7 @@ reset_world() {
 
 run() {   # Aktion -> rc; Ausgabe in out.log
   env PATH="$FAKE:$PATH" PVE_DIR="$T/pve" PCT_BIN="$FAKE/pct" PVESH_BIN="$FAKE/pvesh" PVESM_BIN="$FAKE/pvesm" \
-    FINDMNT_BIN="$FAKE/findmnt" PGREP_BIN="$FAKE/pgrep" RESTORE_STATE_ROOT="$T/state" \
+    FINDMNT_BIN="$FAKE/findmnt" PGREP_BIN="$FAKE/pgrep" RESTORE_STATE_ROOT="$T/state" LXC_DIR="$T/lxcrun" \
     PBS_ENV_LOCK="$T/env.lock" OFFSITE_JOB_LOCK="$T/job.lock" PBS_ENV_POLL=1 PBS_ENV_IP_WAIT=2 PBS_ENV_SVC_WAIT=2 PBS_ENV_ST_WAIT=2 \
     PBS_VMID=901 PBS_STORE=NAS PBS_ENV_ID="${E_ID:-$RID}" PBS_ENV_SIDE="${E_SIDE:-$SIDE}" PBS_ENV_DUMP="${E_DUMP:-$DUMP}" \
     PBS_ENV_ACTION="$1" bash "$ENGINE" > "$T/out.log" 2>&1
@@ -237,6 +237,7 @@ check "Speicher, Anmeldedaten, Container, Zustand weg" bash -c \
   '! grep -q PBS-OFFSITE "$1/storage.cfg" && [ ! -e "$1/priv/storage/PBS-OFFSITE.pw" ] && [ ! -e "$1/lxc/9901.conf" ] && [ ! -e "$2/pbs-env.json" ]' _ "$T/pve" "$T/state"
 check "Vorlage und echter PBS unberuehrt" bash -c 'grep -q "^pbs: PBS-MAIN" "$1/storage.cfg" && [ -s "$1/priv/storage/PBS-MAIN.pw" ] && grep -q "^lxc.mount.entry" "$1/lxc/901.conf"' _ "$T/pve"
 check "Nebenablage bleibt" [ -d "$SIDE/.chunks" ]
+check "LXC-Laufzeitreste des Containers entfernt" [ ! -e "$T/lxcrun/9901" ]
 rc=$(rc_of stop)
 check "stop ein zweites Mal: rc=0" [ "$rc" = 0 ]
 
@@ -286,8 +287,10 @@ check "falscher Datenspeicher in der Nebenablage: rc=2, zurueckgebaut" bash -c \
 # 5) Fremder Container auf der VMID: nie loeschen
 reset_world
 printf 'hostname: fremd\nonboot: 1\n' > "$C9"
+mkdir -p "$T/lxcrun/9901/passthrough"
 rc=$(rc_of stop)
 check "stop mit fremdem Container 9901: verweigert, bleibt" bash -c '[ "$1" = 2 ] && grep -q "hostname: fremd" "$2"' _ "$rc" "$C9"
+check "  ... auch seine LXC-Laufzeitdateien bleiben" [ -d "$T/lxcrun/9901/passthrough" ]
 
 # 6) Rueckbau bei gescheitertem Start
 reset_world
@@ -297,6 +300,7 @@ check "  ... Container geloescht, Zustand weg" bash -c '[ ! -e "$1" ] && [ ! -e 
 reset_world
 rc=$(export ST_INACTIVE=1; rc_of start)
 check "PVE-Speicher wird nicht aktiv: rc=2" [ "$rc" = 2 ]
+check "  ... LXC-Laufzeitreste auch beim Rueckbau entfernt" [ ! -e "$T/lxcrun/9901" ]
 check "  ... Speicher, Anmeldedaten und Container entfernt" bash -c \
   '! grep -q PBS-OFFSITE "$1/storage.cfg" && [ ! -e "$1/priv/storage/PBS-OFFSITE.pw" ] && [ ! -e "$1/lxc/9901.conf" ] && [ ! -e "$2/pbs-env.json" ]' _ "$T/pve" "$T/state"
 reset_world
