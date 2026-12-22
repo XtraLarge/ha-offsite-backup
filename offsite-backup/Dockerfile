@@ -27,6 +27,7 @@ RUN mkdir -p /data/logs /data/secrets /data/backuppc-recovery
 COPY run.sh /
 COPY api.py /
 COPY restore.py /
+COPY pbs_env.py /
 COPY scripts/ /scripts/
 
 RUN chmod +x /run.sh /scripts/*.sh

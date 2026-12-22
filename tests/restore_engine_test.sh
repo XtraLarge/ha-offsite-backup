@@ -527,6 +527,25 @@ check "Gruppen: Fortsetzung rc=0" [ "$rc" = 0 ] || showlog 20
 check "Gruppen: Originalort = Box (auch Loeschung innerhalb der Gruppe)" same "$BOX/ZPool/BackupPC" "$T/mnt/ZPool/BackupPC"
 check "Gruppen: Fortsetzung uebertraegt nur den offenen Teil" bash -c 'grep -q "Teil fertig: cpool/0\*" "$T/out.log" && ! grep -q "Teil fertig: pc/host1" "$T/out.log"'
 
+# 31) PBS-Pruefumgebung arbeitet auf der Nebenablage: nicht neu befuellen,
+#     nicht umschalten, nicht loeschen (auch bei unlesbarem Zustand)
+reset_world
+rc=$(rc_of "$ID1" box-side "$(plan "$ID1" Snap1)")
+check "Pruefumgebung: Nebenablage angelegt" [ "$rc" = 0 ]
+printf '{"id":"%s","phase":"laeuft"}' "$ID1" > "$T/state/pbs-env.json"
+for a in cleanup side-orig box-side; do
+  rc=$(rc_of "$ID1" "$a")
+  check "Pruefumgebung: $a verweigert (rc=2), Nebenablage bleibt" bash -c \
+    '[ "$1" = 2 ] && grep -q "PBS-Pruefumgebung arbeitet auf der Nebenablage" "$2" && [ -d "$3/BackupPC" ]' _ "$rc" "$T/out.log" "$S"
+done
+echo 'kaputt{' > "$T/state/pbs-env.json"
+rc=$(rc_of "$ID1" cleanup)
+check "Pruefumgebung: unlesbarer Zustand sperrt ebenfalls" bash -c '[ "$1" = 2 ] && [ -d "$2/BackupPC" ]' _ "$rc" "$S"
+printf '{"id":"20200101-000000","phase":"laeuft"}' > "$T/state/pbs-env.json"
+rc=$(rc_of "$ID1" cleanup)
+check "Pruefumgebung auf anderer Nebenablage: Aufraeumen erlaubt" bash -c '[ "$1" = 0 ] && [ ! -e "$2" ]' _ "$rc" "$T/mnt/ZPool/OffsiteRestore/$ID1"
+rm -f "$T/state/pbs-env.json"
+
 echo
 if (( FAILS > 0 )); then echo "$FAILS Fehler"; exit 1; fi
 echo "Alle Pruefungen bestanden"
