@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.20.0 - 2026-12-22
+
+### Neu
+- **Gruppierte Teile beim parallelen Abgleich** (Backup und Rückholung). Bisher
+  wurde jedes Verzeichnis der Tiefe 2 ein eigener Teil mit eigener
+  ssh-Verbindung. Für den PBS-Datenspeicher wären das 65536 winzige Teile
+  (`.chunks/0000` … `ffff`) – langsamer als ein einzelner Strom. Jetzt werden
+  Verzeichnisse mit 1024 oder mehr Unterverzeichnissen nach dem ersten Zeichen
+  gruppiert (für `.chunks` 16 Teile); `--delete` wirkt nur innerhalb der Gruppe.
+  Damit kann der PBS-Datenspeicher mit `parallel: true` laufen. BackupPC
+  (128 bzw. wenige Dutzend Unterverzeichnisse) ist davon nicht betroffen.
+
+### Geändert
+- Die BackupPC-Pool-Härtung `--chmod=Fo-x` gilt beim parallelen Abgleich nur
+  noch für einen BackupPC-Datenbaum (`cpool/` und `pc/` in der Wurzel); andere
+  parallele Quellen behalten ihre Modes 1:1.
+
 ## 1.19.1 - 2026-12-21
 
 ### Behoben

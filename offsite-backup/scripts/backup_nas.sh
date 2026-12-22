@@ -284,7 +284,14 @@ run_rsync_parallel() {
   # unveraendert; BackupPC leitet die pending-delete-Marker beim naechsten Lauf
   # ohnehin selbst wieder ab. Gilt bewusst NUR fuer den Pool-Pfad (nicht global),
   # damit die Modes der uebrigen Quellen 1:1 erhalten bleiben.
-  local RSYNC_EXTRA_OPTS=(--chmod=Fo-x)
+  # Seit 1.20 laeuft auch der PBS-Datenspeicher parallel: die Haertung gilt nur
+  # fuer einen BackupPC-Datenbaum (cpool/ und pc/ in der Wurzel), damit andere
+  # Quellen ihre Modes 1:1 behalten.
+  local RSYNC_EXTRA_OPTS=() chm=()
+  if run_root test -d "$src_root/cpool" && run_root test -d "$src_root/pc"; then
+    RSYNC_EXTRA_OPTS=(--chmod=Fo-x); chm=(--chmod=Fo-x)
+    echo "$(date '+%F %T'): BackupPC-Pool erkannt: --chmod=Fo-x (Löschmarker maskiert)"
+  fi
 
   # Struktur-Pass: alles bis Tiefe 2 (Top-Level-Dateien + leere Shard-Dirs),
   # Inhalte ab Tiefe 3 ausgeschlossen (übernehmen die Shards). --delete entfernt
@@ -292,23 +299,27 @@ run_rsync_parallel() {
   # vor Löschung geschützt.
   echo "$(date '+%F %T'): Struktur-Pass (Tiefe ≤2) …"
   local skel_opts=(
-    -aHAX -W --numeric-ids --mkpath --max-alloc=4G --chmod=Fo-x
+    -aHAX -W --numeric-ids --mkpath --max-alloc=4G ${chm[@]+"${chm[@]}"}
     --timeout="$RSYNC_IO_TIMEOUT" --info=none --stats
     --delete -f '- /*/*/**'
   )
   run_root rsync "${skel_opts[@]}" -e "$SSH_CMD" "$src_root/" "${remote}:${dst_path}/"
 
   local shards=()
-  mapfile -t shards < <(run_root find "$src_root" -mindepth 2 -maxdepth 2 -type d -printf '%P\n' 2>/dev/null | sort)
-  local total="${#shards[@]}"
-  echo "$(date '+%F %T'): $total Shards zu übertragen"
+  mapfile -t shards < <(run_root find "$src_root" -mindepth 2 -maxdepth 2 -type d -printf '%P\n' 2>/dev/null | LC_ALL=C sort | group_shards)
+  local total="${#shards[@]}" groups=0 shard
+  for shard in ${shards[@]+"${shards[@]}"}; do [[ "$shard" == *//* ]] && groups=$(( groups + 1 )); done
+  if (( groups > 0 )); then
+    echo "$(date '+%F %T'): $total Shards zu übertragen ($groups davon gruppiert)"
+  else
+    echo "$(date '+%F %T'): $total Shards zu übertragen"
+  fi
   if [[ "$total" -eq 0 ]]; then
     echo "$(date '+%F %T'): Keine Tiefe-2-Verzeichnisse – Struktur-Pass deckt alles ab."
     return 0
   fi
 
   local rc_dir; rc_dir="$(mktemp -d)"
-  local shard
   for shard in "${shards[@]}"; do
     # Fortsetzung: in einer frueheren Etappe auf demselben Snapshot fertig
     # gewordene Teile nicht erneut abgleichen (Zeile zaehlt fuer den Fortschritt).
@@ -318,8 +329,16 @@ run_rsync_parallel() {
     fi
     while (( $(jobs -rp | wc -l) >= jobs )); do wait -n 2>/dev/null || wait; done
     (
-      if RSYNC_SSH="$SSH_CMD_NOCTL" run_rsync "$src_root/$shard/" "${remote}:${dst_path}/$shard/"; then
-        echo "$(date '+%F %T'): Shard fertig: $shard"
+      s_src="$src_root/$shard/"; s_dst="${remote}:${dst_path}/$shard/"; s_lbl="$shard"
+      if [[ "$shard" == *//* ]]; then
+        # Gruppen-Teil: a/ nach a/, nur die Verzeichnisse a/c* (shard_filters)
+        g_a="${shard%%//*}"; g_c="${shard#*//}"
+        s_src="$src_root/$g_a/"; s_dst="${remote}:${dst_path}/$g_a/"; s_lbl="$g_a/$g_c*"
+        mapfile -t g_f < <(shard_filters "$g_c")
+        RSYNC_EXTRA_OPTS+=("${g_f[@]}")
+      fi
+      if RSYNC_SSH="$SSH_CMD_NOCTL" run_rsync "$s_src" "$s_dst"; then
+        echo "$(date '+%F %T'): Shard fertig: $s_lbl"
         if [[ -n "${RESUME_SRC_KEY:-}" ]]; then
           resume_mark_done "shard:$RESUME_SRC_KEY" "$shard"
         fi
@@ -338,6 +357,39 @@ run_rsync_parallel() {
   fi
   echo "$(date '+%F %T'): Alle $total Shards erfolgreich übertragen"
 }
+
+# >>> Shard-Gruppen (wortgleich in backup_nas.sh und restore_nas.sh, geprueft
+# von tests/shard_group_test.sh)
+# Teile = Verzeichnisse der Tiefe 2 ("a/b"). Hat ein Verzeichnis der Tiefe 1
+# sehr viele Unterverzeichnisse (PBS: .chunks/0000 ... ffff = 65536), wird nach
+# dem ersten Byte des Namens gruppiert: "a//c" steht fuer alle a/c*. Sonst
+# kostet jeder winzige Teil eine eigene ssh-Verbindung und der Lauf wird
+# langsamer statt schneller. "//" kommt in einem echten Pfad nicht vor, die
+# Schluessel bleiben so eindeutig.
+SHARD_GROUP_MIN="${SHARD_GROUP_MIN:-1024}"
+[[ "$SHARD_GROUP_MIN" =~ ^[0-9]+$ ]] || SHARD_GROUP_MIN=1024
+group_shards() {   # stdin: "a/b" je Zeile; stdout: Teile ("a/b" oder "a//c")
+  LC_ALL=C awk -v min="$SHARD_GROUP_MIN" '
+    { i = index($0, "/"); if (i < 2 || i == length($0)) next
+      if (index(substr($0, i + 1), "/")) next
+      n[substr($0, 1, i - 1)]++; L[++c] = $0 }
+    END { for (k = 1; k <= c; k++) {
+            i = index(L[k], "/"); p = substr(L[k], 1, i - 1)
+            if (min > 0 && n[p] >= min) {
+              g = p "//" substr(L[k], i + 1, 1)
+              if (!(g in s)) { s[g] = 1; print g }
+            } else print L[k] } }'
+}
+# rsync-Filter fuer einen Gruppen-Teil "a//c" (uebertragen wird a/ nach a/):
+# nur Verzeichnisse, deren Name mit c beginnt, samt Inhalt. Dateien direkt in
+# a/ und alle anderen Verzeichnisse bleiben unberuehrt, auch von --delete
+# (die Dateien uebernimmt der Struktur-Pass).
+shard_filters() {   # $1 = c (ein Byte); stdout: Optionen, je Zeile eine
+  local c="$1"
+  case "$c" in '*'|'?'|'['|"\\") c="\\$c" ;; esac
+  printf '%s\n' -f "+ /$c*/" -f "+ /$c*/**" -f '- *'
+}
+# <<< Shard-Gruppen
 
 zfs_destroy_retry() {
   local snap="$1" i
