@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.21.1 - 2026-12-22
+
+### Behoben
+- PBS-Prüfumgebung: Beenden (und der Rückbau eines gescheiterten Starts) entfernt
+  auch die LXC-Laufzeitdateien des Containers (`/var/lib/lxc/9901`), die Proxmox
+  beim Löschen stehen lässt (Live-Test 2026-12-22). Nur, wenn es den Container
+  nicht mehr gibt und darunter nichts eingehängt ist.
+
 ## 1.21.0 - 2026-12-22
 
 ### Neu

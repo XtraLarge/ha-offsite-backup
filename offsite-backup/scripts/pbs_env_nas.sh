@@ -54,6 +54,7 @@ PVESM="${PVESM_BIN:-pvesm}"
 FINDMNT="${FINDMNT_BIN:-findmnt}"
 PGREP="${PGREP_BIN:-pgrep}"
 PVE_DIR="${PVE_DIR:-/etc/pve}"
+LXC_DIR="${LXC_DIR:-/var/lib/lxc}"
 IP_WAIT="${PBS_ENV_IP_WAIT:-180}"
 SVC_WAIT="${PBS_ENV_SVC_WAIT:-180}"
 ST_WAIT="${PBS_ENV_ST_WAIT:-60}"
@@ -129,6 +130,16 @@ binds_of() {
     $1 ~ /^mp[0-9]+:$/ { split($2, a, ","); if (a[1] ~ /^\//) print a[1] }'
 }
 
+# Laufzeit-Reste von LXC (rules.seccomp, passthrough) laesst PVE beim Loeschen
+# stehen. Nur entfernen, wenn es den Container nicht mehr gibt und darunter
+# nichts eingehaengt ist (Live-Befund 2026-12-22).
+lxc_leftovers() {
+  local d="$LXC_DIR/$VMID"
+  [[ -d "$d" && ! -L "$d" && ! -f "$(conf_file "$VMID")" ]] || return 0
+  [[ -z "$(awk -v p="$d" '$2 == p || index($2, p "/") == 1' /proc/mounts 2>/dev/null)" ]] || return 0
+  rm -rf --one-file-system -- "${d:?}"
+}
+
 # --- Abschluss -------------------------------------------------------------------
 # Scheitert der Start, wird alles in diesem Lauf Angelegte wieder entfernt.
 rollback() {
@@ -142,6 +153,7 @@ rollback() {
   if (( CREATED )) && ours; then
     "$PCT" stop "$VMID" >/dev/null 2>&1
     "$PCT" destroy "$VMID" >/dev/null 2>&1 && say "Container $VMID geloescht"
+    lxc_leftovers
   fi
   if (( CREATED )) && [[ -f "$(conf_file "$VMID")" ]]; then
     say "Container $VMID besteht noch – bitte \"Beenden\" ausfuehren"
@@ -511,6 +523,7 @@ do_stop() {
     fi
     "$PCT" unmount "$VMID" >/dev/null 2>&1 || true
     "$PCT" destroy "$VMID" >/dev/null || die "Container $VMID nicht loeschbar"
+    lxc_leftovers
     say "Container $VMID geloescht"
   fi
   rm -f "$STATE"
