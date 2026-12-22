@@ -119,4 +119,5 @@ jobs:
           bash tests/resume_snapshot_test.sh
           bash tests/snapshot_path_test.sh
           bash tests/restore_engine_test.sh
+          bash tests/shard_group_test.sh
           bash tests/bootstrap_agent_test.sh
