@@ -320,6 +320,31 @@ names = os.listdir(R.LOG_DIR)
 check(len(names) == 1 and names[0].startswith(f"{RID}-box-orig-") and names[0].endswith("-rc3.log"), f"Protokollname {names}")
 check(R.log_text("../../etc/passwd") is None, "Protokoll-Abruf nur mit gueltigem Namen")
 
+# --- PBS-Pruefumgebung: ihre Nebenablage nicht neu befuellen, umschalten, loeschen ---
+def probe_with(env):
+    pr = {"ok": True, "screen": False, "proc": False, "backup_screen": False, "backup_proc": False,
+          "run": {"rundir": False}, "restores": [{"id": RID, "items": []}], "pbs_env": env}
+    return lambda cmd, timeout=0: (sent.append(cmd), types.SimpleNamespace(returncode=0, stdout=json.dumps(pr), stderr=""))[1]
+
+
+for env, act, blocked in (({"id": RID, "phase": "laeuft"}, "cleanup", True),
+                          ({"id": RID, "phase": "laeuft"}, "side-orig", True),
+                          ({"id": RID, "phase": "laeuft"}, "box-side", True),
+                          ({"id": "?", "phase": "unlesbar"}, "cleanup", True),
+                          ({"id": RID, "phase": "laeuft"}, "undo", False),
+                          ({"id": "20261201-000000", "phase": "laeuft"}, "cleanup", False)):
+    sent.clear()
+    R.configure(nas_ssh=probe_with(env))
+    ok, msg = R.start(act, rid=RID, confirm=R.CONFIRM.get(act, ""))
+    launched = any("B_ENGINE" in c or "B_BOOT" in c for c in sent)
+    if blocked:
+        check(not ok and "Prüfumgebung" in msg and not launched, f"Pruefumgebung auf {env['id']}: {act} verweigert ({msg})")
+    else:
+        check("Prüfumgebung" not in msg, f"Pruefumgebung auf {env['id']}: {act} nicht deswegen verweigert ({msg})")
+R.configure(nas_ssh=lambda cmd, timeout=0: (sent.append(cmd), None)[1])
+check("ENV_STATE=" in open(os.path.join(HERE, "..", "offsite-backup", "scripts", "restore_nas.sh")).read(),
+      "Rueckhol-Skript prueft die Pruefumgebung selbst (zweite Linie)")
+
 print()
 if fails:
     print(f"{len(fails)} Fehler")
