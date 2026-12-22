@@ -66,7 +66,7 @@ case "$cmd" in
   exec)
     v="$1"; shift; [[ "$1" == -- ]] && shift
     case "$1" in
-      ip) [[ -n "${NO_IP:-}" ]] || echo "2: eth0    inet ${ENV_IP:-10.10.236.33}/16 brd 10.10.255.255 scope global dynamic eth0"; exit 0 ;;
+      ip) [[ -n "${NO_IP:-}" ]] || echo "2: eth0    inet ${ENV_IP:-192.0.2.33}/24 brd 192.0.2.255 scope global dynamic eth0"; exit 0 ;;
       systemctl) exit 0 ;;
       proxmox-backup-manager)
         if [[ "$2" == datastore ]]; then
@@ -77,8 +77,8 @@ case "$cmd" in
       proxmox-backup-debug)
         shift 2; m="$1"; path="$2"; shift 2
         case "$m $path" in
-          "get /admin/datastore/NAS/namespace") echo '[{"ns":""},{"ns":"GVMHP"}]' ;;
-          "get /admin/datastore/NAS/snapshots") if [[ "$*" == *GVMHP* ]]; then echo "[{},{},{}]"; else echo "[]"; fi ;;
+          "get /admin/datastore/NAS/namespace") echo '[{"ns":""},{"ns":"NS1"}]' ;;
+          "get /admin/datastore/NAS/snapshots") if [[ "$*" == *NS1* ]]; then echo "[{},{},{}]"; else echo "[]"; fi ;;
           "create /admin/datastore/NAS/verify") echo "$* " >> "$T/verify.args"; echo '"UPID:pbs:0001:verify:NAS:root@pam:"' ;;
           "get /nodes/localhost/tasks/"*) echo "{\"status\":\"$(cat "$T/vstatus" 2>/dev/null || echo running)\"}" ;;
           *) exit 1 ;;
@@ -159,18 +159,18 @@ reset_world() {
   mkdir -p "$T/pve/lxc" "$T/pve/priv/storage" "$T/state/$RID" "$SIDE/.chunks/0000" "$Z/PBS/NAS/.chunks" "$T/dump" \
            "$T/tpl-rootfs/etc/proxmox-backup"
   : > "$T/events"
-  printf 'arch: amd64\nhostname: proxmox-backup-server\nnet0: name=eth0,bridge=vmbr0,gw=10.10.0.1,hwaddr=BC:24:11:05:AC:2F,ip=10.10.11.1/16,tag=10,type=veth\nonboot: 1\nrootfs: local-lvm:vm-901-disk-0,size=10G\nunprivileged: 1\nlxc.mount.entry: %s PBS none defaults,bind,create=file\n' \
+  printf 'arch: amd64\nhostname: pbs1\nnet0: name=eth0,bridge=vmbr0,gw=192.0.2.1,hwaddr=BC:24:11:00:00:01,ip=192.0.2.11/24,tag=10,type=veth\nonboot: 1\nrootfs: local-lvm:vm-901-disk-0,size=10G\nunprivileged: 1\nlxc.mount.entry: %s PBS none defaults,bind,create=file\n' \
     "$Z/PBS" > "$T/pve/lxc/901.conf"
   # Die "Sicherung" enthaelt die Konfiguration des echten PBS, inkl. Einbindung
   # des echten Datenspeichers und einer zweiten Netzwerkkarte.
-  { cat "$T/pve/lxc/901.conf"; echo "net1: name=eth1,bridge=vmbr0,ip=10.10.11.9/16,type=veth"; echo "mp1: /ZPool/other,mp=/other"; } > "$DUMP"
+  { cat "$T/pve/lxc/901.conf"; echo "net1: name=eth1,bridge=vmbr0,ip=192.0.2.19/24,type=veth"; echo "mp1: /ZPool/other,mp=/other"; } > "$DUMP"
   printf 'datastore: NAS\n\tcomment \n\tgc-schedule daily\n\tnotification-mode notification-system\n\tpath /PBS/NAS\n' \
     > "$T/tpl-rootfs/etc/proxmox-backup/datastore.cfg"
   printf 'verification: v-1\n\tschedule daily\n\tstore NAS\n' > "$T/tpl-rootfs/etc/proxmox-backup/verification.cfg"
   printf 'prune: p-1\n\tschedule daily\n\tstore NAS\n' > "$T/tpl-rootfs/etc/proxmox-backup/prune.cfg"
-  printf 'dir: local\n\tpath /var/lib/vz\n\tcontent iso\n\npbs: PBS-GVMHP\n\tdatastore NAS\n\tserver 10.10.11.1\n\tcontent backup\n\tfingerprint 6C:26\n\tnamespace GVMHP\n\tusername root@pam!GVMHP\n' \
+  printf 'dir: local\n\tpath /var/lib/vz\n\tcontent iso\n\npbs: PBS-MAIN\n\tdatastore NAS\n\tserver 192.0.2.11\n\tcontent backup\n\tfingerprint 6C:26\n\tnamespace NS1\n\tusername root@pam!tok1\n' \
     > "$T/pve/storage.cfg"
-  echo "geheim" > "$T/pve/priv/storage/PBS-GVMHP.pw"
+  echo "geheim" > "$T/pve/priv/storage/PBS-MAIN.pw"
   echo '[{"id":"job-901","vmid":"901"},{"id":"backup-alle-pbs","all":1,"exclude":"901"}]' > "$T/jobs.json"
   printf 'ZPool\t%s\nZPool/OffsiteRestore/%s\t%s\n' "$Z" "$RID" "$Z/OffsiteRestore/$RID" > "$T/mounts"
   jq -n --arg s "$SIDE" --arg id "$RID" '{id:$id, items:[{dest:"ZPool/PBS/NAS", side:$s, service:"pbs"}]}' > "$T/state/$RID/plan.json"
@@ -194,7 +194,7 @@ nothing_created() { [[ ! -e "$C9" ]] && ! grep -q "^pvesm add" "$T/events" && [[
 reset_world
 rc=$(rc_of start)
 check "start rc=0" [ "$rc" = 0 ] || showlog 25
-check "Ergebnis ok mit Adresse" bash -c 'jq -e ".ok and .state.phase == \"laeuft\" and .state.ip == \"10.10.236.33\" and .state.total == 3" <<<"$1" >/dev/null' _ "$(result)"
+check "Ergebnis ok mit Adresse" bash -c 'jq -e ".ok and .state.phase == \"laeuft\" and .state.ip == \"192.0.2.33\" and .state.total == 3" <<<"$1" >/dev/null' _ "$(result)"
 check "keine rohen LXC-Eintraege (echter Datenspeicher nicht eingebunden)" bash -c '! grep -q "^lxc\." "$1"' _ "$C9"
 check "beim Start: keine LXC-Eintraege, nur Nebenablage, kein Autostart" grep -qx "start 9901 lxc=0 mp=$SIDE,mp=/PBS/NAS onboot=0" "$T/events"
 check "weitere Einbindung und Netzwerkkarte entfernt" bash -c '! grep -qE "^(mp1|net1):" "$1"' _ "$C9"
@@ -211,11 +211,11 @@ check "VMID aus 'alle Gaeste'-Job ausgenommen, Einzeljob unveraendert" bash -c \
   'jq -e ".[0].exclude == null and .[1].exclude == \"901,9901\"" "$1" >/dev/null' _ "$T/jobs.json"
 check "Ausnahme vor dem Anlegen" bash -c 'awk "/^pvesh set/{p=NR} /^restore/{r=NR} END{exit !(p && r && p<r)}" "$1"' _ "$T/events"
 check "PVE-Speicher wie Vorlage (Benutzer, Namespace), neue Adresse, aktiv" bash -c \
-  'awk "/^pbs: PBS-OFFSITE/{on=1} on" "$1" > "$1.n"; grep -qx $'"'"'\tserver 10.10.236.33'"'"' "$1.n" && grep -qx $'"'"'\tusername root@pam!GVMHP'"'"' "$1.n" && grep -qx $'"'"'\tnamespace GVMHP'"'"' "$1.n" && grep -qx $'"'"'\tprune-backups keep-all=1'"'"' "$1.n" && ! grep -q "disable" "$1.n"' _ "$T/pve/storage.cfg"
-check "Anmeldedaten kopiert" cmp -s "$T/pve/priv/storage/PBS-GVMHP.pw" "$T/pve/priv/storage/PBS-OFFSITE.pw"
+  'awk "/^pbs: PBS-OFFSITE/{on=1} on" "$1" > "$1.n"; grep -qx $'"'"'\tserver 192.0.2.33'"'"' "$1.n" && grep -qx $'"'"'\tusername root@pam!tok1'"'"' "$1.n" && grep -qx $'"'"'\tnamespace NS1'"'"' "$1.n" && grep -qx $'"'"'\tprune-backups keep-all=1'"'"' "$1.n" && ! grep -q "disable" "$1.n"' _ "$T/pve/storage.cfg"
+check "Anmeldedaten kopiert" cmp -s "$T/pve/priv/storage/PBS-MAIN.pw" "$T/pve/priv/storage/PBS-OFFSITE.pw"
 check "erst deaktiviert angelegt, dann Anmeldedaten, dann aktiviert" bash -c \
   'grep -q "^pvesm add PBS-OFFSITE .*--disable 1" "$1" && awk "/^pvesm add/{a=NR} /^pvesm enable/{e=NR} END{exit !(a && e && a<e)}" "$1"' _ "$T/events"
-check "Vorlage unveraendert" bash -c 'awk "/^pbs: PBS-GVMHP/{on=1} /^$/{on=0} on" "$1" | grep -qx $'"'"'\tserver 10.10.11.1'"'"'' _ "$T/pve/storage.cfg"
+check "Vorlage unveraendert" bash -c 'awk "/^pbs: PBS-MAIN/{on=1} /^$/{on=0} on" "$1" | grep -qx $'"'"'\tserver 192.0.2.11'"'"'' _ "$T/pve/storage.cfg"
 
 # 2) Status, Pruefung
 rc=$(rc_of status)
@@ -235,7 +235,7 @@ rc=$(rc_of stop)
 check "stop rc=0" [ "$rc" = 0 ] || showlog
 check "Speicher, Anmeldedaten, Container, Zustand weg" bash -c \
   '! grep -q PBS-OFFSITE "$1/storage.cfg" && [ ! -e "$1/priv/storage/PBS-OFFSITE.pw" ] && [ ! -e "$1/lxc/9901.conf" ] && [ ! -e "$2/pbs-env.json" ]' _ "$T/pve" "$T/state"
-check "Vorlage und echter PBS unberuehrt" bash -c 'grep -q "^pbs: PBS-GVMHP" "$1/storage.cfg" && [ -s "$1/priv/storage/PBS-GVMHP.pw" ] && grep -q "^lxc.mount.entry" "$1/lxc/901.conf"' _ "$T/pve"
+check "Vorlage und echter PBS unberuehrt" bash -c 'grep -q "^pbs: PBS-MAIN" "$1/storage.cfg" && [ -s "$1/priv/storage/PBS-MAIN.pw" ] && grep -q "^lxc.mount.entry" "$1/lxc/901.conf"' _ "$T/pve"
 check "Nebenablage bleibt" [ -d "$SIDE/.chunks" ]
 rc=$(rc_of stop)
 check "stop ein zweites Mal: rc=0" [ "$rc" = 0 ]
@@ -284,7 +284,7 @@ reset_world
 rc=$(export FAIL_RESTORE=1; rc_of start)
 check "pct restore scheitert: rc=2, Zustand weg" bash -c '[ "$1" = 2 ] && [ ! -e "$2/pbs-env.json" ] && [ ! -e "$3" ]' _ "$rc" "$T/state" "$C9"
 reset_world
-rc=$(export ENV_IP=10.10.11.1; rc_of start)
+rc=$(export ENV_IP=192.0.2.11; rc_of start)
 check "Adresse = echter PBS: rc=2, zurueckgebaut" bash -c '[ "$1" = 2 ] && [ ! -e "$2" ]' _ "$rc" "$C9"
 
 echo
