@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 
 import restore as offsite_restore
+import pbs_env
 
 PORT = 8099
 INGRESS_PATH = os.environ.get("INGRESS_PATH", "")
@@ -1659,6 +1660,11 @@ offsite_restore.configure(
     nas_ssh=_nas_ssh, read_options=read_options, box_snapshot_names=_box_snapshot_names,
     offsite_key=OFFSITE_KEY, backup_active=_backup_active, log=log)
 
+pbs_env.configure(
+    nas_ssh_long=_nas_ssh_long, read_options=read_options,
+    restore_state=lambda force: offsite_restore.state(force=force),
+    list_vzdump=list_vzdump_snapshots, log=log)
+
 
 class MQTTClient:
     DEVICE = {
@@ -2034,6 +2040,27 @@ DASHBOARD_HTML = """\
         <button class="btn-primary btn-sm" onclick="resetPbsLxcStatus()" id="pbs-lxc-reset-btn" style="display:none">&#10006; Zur&#252;cksetzen</button>
       </div>
     </div>
+  </div>
+
+  <!-- Karte 6: PBS-Pruefumgebung auf der Offsite-Kopie -->
+  <div class="card" id="pbs-env-card">
+    <div class="card-header">
+      <h2>PBS-Pr&#252;fumgebung (Offsite-Kopie)</h2>
+      <button class="btn-icon" onclick="loadPbsEnv(true)" title="Aktualisieren">&#8635;</button>
+    </div>
+    <p style="font-size:.85rem;color:#666;margin-bottom:.6rem">
+      Startet einen tempor&#228;ren PBS (Container 9901) auf der Offsite-Kopie des Datenspeichers &ndash;
+      vorher mit &bdquo;Offsite zur&#252;ckholen&ldquo; den PBS-Datenspeicher in eine <b>Nebenablage</b> holen.
+      Der Pr&#252;f-PBS liest nur (Datenspeicher schreibgesch&#252;tzt, keine Jobs), seine Adresse kommt per DHCP.
+      In Proxmox erscheint er als Speicher <b>PBS-OFFSITE</b>: Sicherungen durchsehen und auf eine <b>freie</b>
+      VMID wiederherstellen. &bdquo;Alle Sicherungen pr&#252;fen&ldquo; liest jeden Chunk der Kopie.
+      Beenden entfernt Speicher und Container; die Nebenablage bleibt bis zum Aufr&#228;umen.
+    </p>
+    <div id="pe-body" style="font-size:.86rem">Lade&#8230;</div>
+    <details style="margin-top:.5rem;font-size:.84rem">
+      <summary style="cursor:pointer;color:#666">Protokoll</summary>
+      <pre id="pe-log" style="max-height:260px;overflow-y:auto;background:#fff;border:1px solid #eee;padding:.5rem;border-radius:4px;font-size:.76rem"></pre>
+    </details>
   </div>
 
   <!-- Karte 4: Log -->
@@ -2488,22 +2515,24 @@ async function loadRestoreState(force) {
     const last = r.last || null;
     const okTxt = last ? (String(last.rc) === '0' ? '<span class="badge badge-ok">ok</span>' : '<span class="badge badge-failed">rc ' + esc(last.rc) + '</span>') : '<span class="badge badge-unbekannt">–</span>';
     let btns = '';
+    const envUses = !!(d.pbs_env && (d.pbs_env.id === r.id || d.pbs_env.id === '?'));
     if (!d.running && !d.backup_running) {
-      if (last && String(last.rc) !== '0' && last.action !== 'cleanup')
+      if (last && String(last.rc) !== '0' && last.action !== 'cleanup' && !(envUses && ['box-side', 'side-orig'].includes(last.action)))
         btns += rsButton('btn-primary', 'Fortsetzen', `restoreAction('${esc(last.action)}','${esc(r.id)}')`);
-      if (r.side_complete && r.side_exists)
+      if (r.side_complete && r.side_exists && !envUses)
         btns += rsButton('btn-danger', 'Umschalten', `restoreAction('side-orig','${esc(r.id)}')`);
       if (r.snapshots && r.snapshots.length)
         btns += rsButton('btn-secondary', 'Zurückrollen', `restoreAction('undo','${esc(r.id)}')`);
       if (r.blocked)
         btns += rsButton('btn-secondary', 'Sperre aufheben', `restoreUnblock('${esc(r.id)}')`);
-      else
+      else if (!envUses)
         btns += rsButton('btn-secondary', 'Aufräumen', `restoreAction('cleanup','${esc(r.id)}')`);
     }
     const extra = [];
     if (r.side_exists) extra.push('Nebenablage ' + (r.side_used / 1024 ** 3).toFixed(1) + ' GB' + (r.side_complete ? '' : ' (unvollständig)'));
     if (r.snapshots && r.snapshots.length) extra.push(r.snapshots.length + ' Sicherungs-Snapshot(s)');
     if (r.blocked) extra.push('<b style="color:#c62828">sperrt das Backup</b>');
+    if (envUses) extra.push('<b>von der PBS-Prüfumgebung benutzt</b>');
     h += `<div style="border-top:1px solid #eee;padding:.4rem 0">`
        + `<div><b>${esc(rsIdDate(r.id))}</b> · Stand ${esc(r.snapshot || 'live')} · ${okTxt} ${last ? esc((d.labels || {})[last.action] || last.action) : ''}</div>`
        + `<div style="color:#666">${(r.items || []).map(i => '<code>' + esc(i.dest) + '</code>').join(', ')}</div>`
@@ -2512,6 +2541,87 @@ async function loadRestoreState(force) {
        + `<div>${btns}</div></div>`;
   }
   list.innerHTML = h;
+}
+
+let _peTimer = null;
+let _peCands = [];
+function peBox(color, html) {
+  return `<div style="padding:.5rem .7rem;background:${color};border-radius:6px;margin-bottom:.5rem">${html}</div>`;
+}
+async function loadPbsEnv(force) {
+  const body = document.getElementById('pe-body');
+  let d;
+  try {
+    d = await fetch(base + '/api/pbs_env/state' + (force ? '?force=1' : '')).then(r => r.json());
+  } catch (e) { body.textContent = 'Fehler: ' + e.message; return; }
+  const env = d.env || {}, st = env.state || null, op = d.op || {};
+  const lg = document.getElementById('pe-log');
+  lg.textContent = d.log_tail || ''; lg.scrollTop = lg.scrollHeight;
+  let h = '';
+  if (d.busy) h += peBox('#f0f8ff', '&#8987; ' + esc(op.op) + ' l&#228;uft &hellip;');
+  else if (op.status === 'error') h += peBox('#ffebee', '<b>' + esc(op.op) + ' fehlgeschlagen:</b> ' + esc(op.msg));
+  else if (op.status === 'done' && op.msg) h += peBox('#e8f5e9', esc(op.msg));
+  if (env.ok === false && !st) h += peBox('#fff8e1', 'Zustand nicht abrufbar: ' + esc(env.msg));
+  let verifyRunning = false;
+  if (st && st.phase) {
+    const rows = [];
+    rows.push(['Nebenablage', esc(rsIdDate(st.id)) + ' <code>' + esc(st.side) + '</code>']);
+    rows.push(['Zustand', st.phase === 'laeuft' ? '<span class="badge badge-ok">l&#228;uft</span>' : esc(st.phase)
+               + (env.ct ? ' &middot; Container ' + esc(d.vmid) + ': ' + esc(env.ct) : '')]);
+    if (st.url) rows.push(['PBS-Oberfl&#228;che', `<a href="${esc(st.url)}" target="_blank" rel="noopener">${esc(st.url)}</a> (Anmeldung wie beim echten PBS)`]);
+    rows.push(['PVE-Speicher', '<b>' + esc(env.storage_name || d.storage) + '</b> ' + esc(env.storage || '')
+               + (st.namespace ? ' &middot; Namespace ' + esc(st.namespace) : '')]);
+    if (st.counts) rows.push(['Sicherungen', Object.entries(st.counts).map(([k, v]) => esc(k || 'Wurzel') + ': ' + esc(v)).join(', ')]);
+    if (st.verify_upid) {
+      const v = env.verify || {};
+      let t;
+      if (v.status === 'running') { verifyRunning = true; t = '&#8987; l&#228;uft'; }
+      else if (v.status === 'stopped') t = v.exitstatus === 'OK' ? '<span class="badge badge-ok">ohne Fehler</span>' : '<span class="badge badge-failed">' + esc(v.exitstatus || 'Fehler') + '</span>';
+      else t = 'unbekannt';
+      const tail = (env.verify_tail || '').trim().split('\\n').slice(-2).join(' &middot; ');
+      rows.push(['Pr&#252;fung', t + (tail ? '<div style="color:#666;font-size:.8rem">' + esc(tail) + '</div>' : '')]);
+    }
+    h += '<div style="display:grid;gap:.3rem">' + rows.map(r => `<div class="row"><span class="label">${r[0]}</span><span>${r[1]}</span></div>`).join('') + '</div>';
+    h += '<div class="actions" style="margin-top:.6rem">';
+    if (st.phase === 'laeuft' && !d.busy && !verifyRunning) h += rsButton('btn-primary', 'Alle Sicherungen pr&#252;fen', 'pbsEnvVerify()');
+    if (!d.busy) h += rsButton('btn-danger', 'Beenden', 'pbsEnvStop()');
+    h += '</div>';
+  } else if (!d.busy) {
+    _peCands = d.candidates || [];
+    if (!_peCands.length) {
+      h += '<div style="color:#666">Keine vollst&#228;ndige PBS-Nebenablage. Zuerst unter &bdquo;Offsite zur&#252;ckholen&ldquo; den PBS-Datenspeicher in eine Nebenablage holen.</div>';
+    } else {
+      h += '<div class="row"><span class="label">Nebenablage</span><select id="pe-cand" style="border:1px solid #ddd;border-radius:4px;padding:.3rem .5rem;font-size:.88rem;flex:1">'
+         + _peCands.map((c, i) => `<option value="${i}">${esc(rsIdDate(c.id))} · Stand ${esc(c.snapshot || 'live')} · ${esc(c.dest)} (${(c.side_used / 1024 ** 3).toFixed(0)} GB)</option>`).join('')
+         + '</select></div>';
+      h += '<div style="color:#666;margin:.3rem 0">Container aus: ' + (d.dump ? '<code>' + esc(d.dump.filename) + '</code>' : '<b>keine vzdump-Sicherung des PBS gefunden</b>') + '</div>';
+      if (d.restore_running) h += '<div style="color:#666">Eine R&#252;ckholung l&#228;uft &ndash; Start erst danach.</div>';
+      else if (d.dump) h += '<div class="actions">' + rsButton('btn-success', '&#9654; Pr&#252;fumgebung starten', 'pbsEnvStart()') + '</div>';
+    }
+  }
+  body.innerHTML = h;
+  if (d.busy || verifyRunning) { if (!_peTimer) _peTimer = setInterval(() => loadPbsEnv(false), 15000); }
+  else if (_peTimer) { clearInterval(_peTimer); _peTimer = null; }
+}
+async function pbsEnvStart() {
+  const c = _peCands[parseInt(document.getElementById('pe-cand').value, 10)];
+  if (!c) return;
+  if (!confirm('PBS-Prüfumgebung auf der Nebenablage vom ' + rsIdDate(c.id) + ' starten?\\n\\nLegt Container 9901 und den PVE-Speicher PBS-OFFSITE an. Der echte PBS bleibt unberührt.')) return;
+  const r = await rsPost('/api/pbs_env/start', {id: c.id, side: c.side});
+  alert(r.message || (r.ok ? 'gestartet' : 'Fehler'));
+  loadPbsEnv(true);
+}
+async function pbsEnvVerify() {
+  if (!confirm('Alle Sicherungen der Offsite-Kopie prüfen?\\n\\nLiest jeden Chunk der Nebenablage – das dauert Stunden. Der Prüf-PBS bleibt dabei nutzbar.')) return;
+  const r = await rsPost('/api/pbs_env/verify', {});
+  alert(r.message || (r.ok ? 'gestartet' : 'Fehler'));
+  loadPbsEnv(true);
+}
+async function pbsEnvStop() {
+  if (!confirm('Prüfumgebung beenden?\\n\\nEntfernt den PVE-Speicher PBS-OFFSITE und löscht Container 9901. Wiederherstellungen aus PBS-OFFSITE vorher abschließen. Die Nebenablage bleibt.')) return;
+  const r = await rsPost('/api/pbs_env/stop', {});
+  alert(r.message || (r.ok ? 'wird beendet' : 'Fehler'));
+  loadPbsEnv(true);
 }
 
 async function loadRestoreLogs() {
@@ -2536,6 +2646,7 @@ fetch(base + '/api/options').then(r => r.json()).then(o => { window._opts = o; }
 loadPbsLxcDumps(false);
 loadRestoreSources();
 loadRestoreState(false);
+loadPbsEnv(false);
 loadStatus(); loadLog(); loadOffsiteInfo();
 setInterval(loadStatus, 15000);
 setInterval(() => loadLog(false), 30000);
@@ -2555,6 +2666,7 @@ _API_ROUTES = (
     "/api/recovery/pbs_lxc/start", "/api/recovery/pbs_lxc/reset",
     "/api/restore/state", "/api/restore/sources", "/api/restore/logs", "/api/restore/log",
     "/api/restore/preview", "/api/restore/start", "/api/restore/abort", "/api/restore/unblock",
+    "/api/pbs_env/state", "/api/pbs_env/start", "/api/pbs_env/verify", "/api/pbs_env/stop",
 )
 
 
@@ -2622,6 +2734,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"dumps": data})
         elif path == "/api/recovery/pbs_lxc/status":
             self._json(get_pbs_lxc_restore_status())
+        elif path == "/api/pbs_env/state":
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            self._json(pbs_env.state(force=bool(q.get("force"))))
         elif path in ("/api/restore/state", "/api/restore/sources", "/api/restore/logs", "/api/restore/log"):
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             if path == "/api/restore/state":
@@ -2707,6 +2822,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": ok, "message": msg}, 200 if ok else 409)
         elif path == "/api/restore/unblock":
             ok, msg = offsite_restore.unblock(body.get("id", ""), body.get("confirm", ""))
+            self._json({"ok": ok, "message": msg}, 200 if ok else 409)
+        elif path in ("/api/pbs_env/start", "/api/pbs_env/verify", "/api/pbs_env/stop"):
+            if path == "/api/pbs_env/start":
+                ok, msg = pbs_env.start(body.get("id", ""), body.get("side", ""))
+            elif path == "/api/pbs_env/verify":
+                ok, msg = pbs_env.verify()
+            else:
+                ok, msg = pbs_env.stop()
             self._json({"ok": ok, "message": msg}, 200 if ok else 409)
         else:
             self._json({"error": "Not found"}, 404)

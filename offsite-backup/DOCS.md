@@ -176,6 +176,33 @@ Recreates the PBS container from a vzdump file stored on the storage host (locat
 (checked cluster-wide, no `--force`). If the original PBS (`pbs_lxc_vmid`) still
 exists, the new container is created but not started (same IP, same datastore).
 
+### PBS test environment card
+
+A temporary PBS working on the **offsite copy** of the datastore – to check that the
+copy is complete and readable, and to restore single guests from it without touching
+the real PBS.
+
+1. Under **Restore from offsite**, fetch the PBS datastore (e.g. `ZPool/PBS/NAS`) into a
+   **side location** – current state or a storage box snapshot.
+2. **Start test environment**: container 9901 is created from the newest vzdump of the
+   PBS (`pbs_lxc_vmid`). Before the first start, all mounts and raw LXC entries from the
+   backup are removed; only the side location is mounted (checked before the start).
+   Network via DHCP, no autostart, datastore in *read-only* maintenance mode, no GC,
+   prune, verify or sync jobs, no update notifications. The VMID is permanently
+   excluded from all "all guests" backup jobs.
+3. Proxmox shows the storage **PBS-OFFSITE** (user, namespace and credentials as for the
+   real PBS storage). Browse backups there and restore them **to a free VMID**. The PBS
+   web UI is reachable at the address shown.
+4. **Verify all backups** starts a verification of the whole datastore in the test PBS
+   (`--ignore-verified false`, reads every chunk; takes hours).
+5. **Stop** removes the PBS-OFFSITE storage and deletes the container. The side location
+   stays until it is cleaned up under "Restore from offsite".
+
+While the test environment runs, its side location cannot be refilled, switched or
+cleaned up. Only a container tagged `offsite-pruefung` is deleted, and only a storage the
+test environment created is removed. If the start fails, everything created is removed
+again.
+
 ### After a total loss (order)
 
 1. Reinstall the storage host, set up the pool and `authorized_keys`, connect the add-on.
