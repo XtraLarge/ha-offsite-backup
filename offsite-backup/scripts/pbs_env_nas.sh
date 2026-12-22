@@ -61,7 +61,9 @@ POLL="${PBS_ENV_POLL:-3}"
 
 RESULT_OK=false
 RESULT_MSG=""
-DSPATH=""
+DSPATH=""          # Pfad des Datenspeichers im Container (datastore.cfg)
+DSSIDE=""          # derselbe Datenspeicher in der Nebenablage
+SRC_BINDS=""       # Einbindungen aus der Sicherung: Quelle<TAB>Ziel im Container
 EXTRA='{}'
 CREATED=0          # Container in diesem Lauf angelegt
 ST_CREATED=0       # PVE-Speicher in diesem Lauf angelegt
@@ -201,7 +203,11 @@ check_inputs() {
     || die "$SIDE gehoert nicht zur Rueckholung $RID"
   [[ -d "$SIDE" && ! -L "$SIDE" ]] || die "Nebenablage $SIDE fehlt"
   [[ "$(realpath -e -- "$SIDE")" == "$SIDE" ]] || die "Nebenablage $SIDE fuehrt ueber eine Verknuepfung"
-  [[ -d "$SIDE/.chunks" ]] || die "$SIDE ist kein PBS-Datenspeicher (.chunks fehlt)"
+  # Die Quelle kann der Datenspeicher selbst sein oder ihn enthalten (z. B.
+  # ZPool/PBS mit dem Datenspeicher unter NAS); genau zugeordnet wird nach dem
+  # Anlegen (resolve_dsside), hier nur: es gibt einen.
+  [[ -n "$(find "$SIDE" -maxdepth 4 -type d -name .chunks -print -quit 2>/dev/null)" ]] \
+    || die "in $SIDE liegt kein PBS-Datenspeicher (.chunks fehlt)"
   local src
   src="$("$FINDMNT" -n -o SOURCE --target "$SIDE" 2>/dev/null | head -n1)"
   [[ "$src" =~ ^[A-Za-z0-9_.:-]+/OffsiteRestore/${RID}$ ]] \
@@ -289,7 +295,13 @@ prepare_config() {
   "$PCT" set "$VMID" --onboot 0 --tags "$MARK" --hostname "$HOST_NEW" --cores "$CORES" --memory "$MEMORY" \
     --description "Offsite-Pruefumgebung (Add-on Offsite Backup) auf Nebenablage $RID – wird beim Beenden geloescht" >/dev/null \
     || die "pct set fehlgeschlagen"
-  # weitere Netzwerkkarten und Einbindungen aus der Sicherung entfernen
+  # Einbindungen der Sicherung merken (fuer die Zuordnung des Datenspeichers),
+  # danach weitere Netzwerkkarten und Einbindungen entfernen
+  SRC_BINDS="$(conf_main "$VMID" | awk '
+    $1 == "lxc.mount.entry:" && $2 ~ /^\// { t = $3; if (t !~ /^\//) t = "/" t; print $2 "\t" t }
+    $1 ~ /^mp[0-9]+:$/ { n = split($2, a, ","); mp = ""
+                         for (i = 2; i <= n; i++) if (a[i] ~ /^mp=/) mp = substr(a[i], 4)
+                         if (a[1] ~ /^\// && mp != "") print a[1] "\t" mp }')"
   for k in $(conf_main "$VMID" | awk -F: '$1 ~ /^(net[1-9][0-9]*|mp[0-9]+|dev[0-9]+)$/ {print $1}'); do
     "$PCT" set "$VMID" --delete "$k" >/dev/null || die "pct set --delete $k fehlgeschlagen"
   done
@@ -306,8 +318,34 @@ prepare_config() {
 }
 # Erst nachdem alle alten Einbindungen entfernt sind und der Pfad des
 # Datenspeichers im Container feststeht.
+# Wo liegt der Datenspeicher in der Nebenablage? Pfad im Container (DSPATH)
+# ueber die Einbindungen der Sicherung auf den Host abbilden (z. B. /PBS/NAS ->
+# /ZPool/PBS/NAS), dann relativ zum Originalort der Quelle in die Nebenablage.
+resolve_dsside() {
+  local src tgt h="" target
+  while IFS=$'\t' read -r src tgt; do
+    [[ -n "$src" && -n "$tgt" ]] || continue
+    tgt="${tgt%/}"
+    [[ -n "$tgt" ]] || continue
+    if [[ "$DSPATH" == "$tgt" || "$DSPATH" == "$tgt"/* ]]; then h="$src${DSPATH#"$tgt"}"; break; fi
+  done <<<"$SRC_BINDS"
+  target="$(jq -r --arg s "$SIDE" '[.items[] | select(.side == $s) | .target][0] // ""' "$STATE_ROOT/$RID/plan.json" 2>/dev/null || true)"
+  if [[ -n "$h" && -n "$target" ]] && under "$target" "$h"; then
+    DSSIDE="$SIDE${h#"$target"}"
+    [[ -d "$DSSIDE/.chunks" ]] || die "Datenspeicher $STORE ($h) liegt nicht in der Nebenablage ($DSSIDE fehlt)"
+  elif [[ -d "$SIDE/.chunks" ]]; then
+    DSSIDE="$SIDE"
+  else
+    die "Datenspeicher $STORE (${h:-$DSPATH}) liegt nicht in der Nebenablage${target:+ der Quelle $target}"
+  fi
+  valid_abs "$DSSIDE" && [[ -d "$DSSIDE/.chunks" && ! -L "$DSSIDE" ]] || die "$DSSIDE ist kein PBS-Datenspeicher (.chunks fehlt)"
+  [[ "$(realpath -e -- "$DSSIDE")" == "$DSSIDE" ]] || die "$DSSIDE fuehrt ueber eine Verknuepfung"
+  [[ "$("$FINDMNT" -n -o SOURCE --target "$DSSIDE" 2>/dev/null | head -n1)" =~ ^[A-Za-z0-9_.:-]+/OffsiteRestore/${RID}$ ]] \
+    || die "$DSSIDE liegt nicht auf dem Nebenablage-Dataset"
+  say "Datenspeicher in der Nebenablage: $DSSIDE"
+}
 attach_side() {
-  "$PCT" set "$VMID" --mp0 "$SIDE,mp=$DSPATH" >/dev/null || die "Nebenablage nicht einbindbar"
+  "$PCT" set "$VMID" --mp0 "$DSSIDE,mp=$DSPATH" >/dev/null || die "Nebenablage nicht einbindbar"
 }
 
 verify_config() {
@@ -315,10 +353,10 @@ verify_config() {
   cfg="$(conf_main "$VMID")"
   ! grep -q '^lxc\.' <<<"$cfg" || die "rohe LXC-Eintraege noch vorhanden"
   mps="$(grep -E '^(mp[0-9]+|dev[0-9]+):' <<<"$cfg" || true)"
-  [[ "$mps" == "mp0: $SIDE,mp=$DSPATH" ]] || die "Einbindungen nicht wie erwartet: ${mps:-keine}"
+  [[ "$mps" == "mp0: $DSSIDE,mp=$DSPATH" ]] || die "Einbindungen nicht wie erwartet: ${mps:-keine}"
   while IFS= read -r b; do
     [[ -n "$b" ]] || continue
-    [[ "$b" == "$SIDE" ]] || die "fremde Einbindung $b"
+    [[ "$b" == "$DSSIDE" ]] || die "fremde Einbindung $b"
   done < <(binds_of "$VMID")
   grep -qE '^net0: .*ip=dhcp' <<<"$cfg" || die "Netzwerk nicht auf DHCP"
   ! grep -qE '^net0: .*(gw=|ip=[0-9])' <<<"$cfg" || die "feste Adresse im Netzwerk"
@@ -369,9 +407,10 @@ do_start() {
   printf '%s\n' "$out" | tail -n 3
   prepare_config
   prepare_rootfs
+  resolve_dsside
   attach_side
   verify_config
-  state_set '.phase = "starten" | .dspath = $d' --arg d "$DSPATH"
+  state_set '.phase = "starten" | .dspath = $d | .dsside = $s' --arg d "$DSPATH" --arg s "$DSSIDE"
 
   say "Starte Container $VMID ..."
   "$PCT" start "$VMID" >/dev/null || die "Start fehlgeschlagen"
