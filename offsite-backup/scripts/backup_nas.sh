@@ -96,13 +96,51 @@ RSYNC_RETRY_SLEEP=120
 RSYNC_RETRY_BACKOFF=1
 RSYNC_IO_TIMEOUT=600
 SSH_CONNECT_TIMEOUT=30
-RSYNC_LOG="${RSYNC_LOG:-/tmp/rsync_itemized.log}"
+# Liste der geaenderten Dateien je Lauf (rsync --log-file, fuer Diagnosen wie
+# den CoW-Churn #747/#748). Bis 1.21.1 lag sie in /tmp – auf dem NAS ein tmpfs,
+# also RAM: ein Lauf mit vielen Aenderungen belegte bis 1,5 GB bis zum naechsten
+# Lauf. Jetzt auf der Platte, nach dem Lauf komprimiert, nach RSYNC_LOG_DAYS
+# Tagen geloescht. Jede Etappe schreibt eine eigene Datei.
+RSYNC_LOG_DIR="${RSYNC_LOG_DIR:-/var/log/offsite-backup}"
+RSYNC_LOG_OLD="${RSYNC_LOG_OLD:-/tmp/rsync_itemized.log}"
+RSYNC_LOG_DAYS="${RSYNC_LOG_DAYS:-35}"
+[[ "$RSYNC_LOG_DAYS" =~ ^[1-9][0-9]*$ ]] || RSYNC_LOG_DAYS=35
+RSYNC_LOG="${RSYNC_LOG:-$RSYNC_LOG_DIR/rsync_itemized_$(date +%Y%m%d-%H%M%S).log}"
 SCREEN_LOG="${SCREEN_LOG:-/tmp/rsync_screen.log}"
 
 is_root() { [[ "${EUID:-$(id -u)}" -eq 0 ]]; }
 run_root() { if is_root; then "$@"; else sudo "$@"; fi; }
 
-: > "$RSYNC_LOG"
+# Reste frueherer Laeufe: alten RAM-Ort raeumen, unkomprimierte Dateien
+# abgebrochener Etappen komprimieren, alte Listen loeschen. Fehler hier duerfen
+# den Lauf nie verhindern.
+rsync_log_prepare() {
+  local f
+  run_root mkdir -p "$RSYNC_LOG_DIR" || return 0
+  run_root rm -f -- "$RSYNC_LOG_OLD" || true
+  for f in "$RSYNC_LOG_DIR"/rsync_itemized_*.log; do
+    [[ -f "$f" && "$f" != "$RSYNC_LOG" ]] || continue
+    run_root nice -n 19 gzip -f -- "$f" || true
+  done
+  run_root find "$RSYNC_LOG_DIR" -maxdepth 1 -type f -name 'rsync_itemized_*.log.gz' -mtime +"$RSYNC_LOG_DAYS" -delete || true
+}
+# Nach dem Lauf (auch nach einem Fehler) komprimieren; leer = entfernen.
+rsync_log_finish() {
+  if [[ -s "$RSYNC_LOG" ]]; then
+    run_root nice -n 19 gzip -f -- "$RSYNC_LOG" 2>/dev/null || true
+  elif [[ -f "$RSYNC_LOG" ]]; then
+    run_root rm -f -- "$RSYNC_LOG" || true
+  fi
+}
+rsync_log_open() {
+  if ! run_root touch "$RSYNC_LOG" 2>/dev/null; then
+    echo "$(date '+%F %T'): WARN: rsync-Dateiliste $RSYNC_LOG nicht anlegbar – Lauf ohne Liste"
+    RSYNC_LOG=/dev/null
+  fi
+}
+rsync_log_prepare
+rsync_log_open
+trap rsync_log_finish EXIT
 # --mkpath (rsync >=3.2.3): legt fehlende Eltern-Pfadkomponenten des Ziels an.
 # Noetig fuer verschachtelte neue dests (z. B. ZPool/VMGuest, ZPool/PBS/NAS aus
 # #1054), deren Remote-Parent auf der Box noch nicht existiert; sonst scheitert

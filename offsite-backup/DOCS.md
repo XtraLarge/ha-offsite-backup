@@ -238,6 +238,8 @@ again.
 6. Delete the ZFS snapshots again
 7. Create a storage-box snapshot via API (`Snap_YYYY-MM-DD`)
 
+The list of changed files of each run (rsync `--log-file`) is kept in `/var/log/offsite-backup/rsync_itemized_<time>.log` (one file per stage), compressed with gzip after the run and deleted after 35 days. Up to 1.21.1 it lived in `/tmp` – a tmpfs on Proxmox, i.e. RAM.
+
 > Which sources are backed up is driven by the `backup_sources` option – see the `backup_sources` concept in the [README](../README.md). Earlier versions hard-wired the three rsync targets; since 1.3.0 the list is configurable.
 
 ### Retry logic
