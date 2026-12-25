@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.21.2 - 2026-12-25
+
+### Behoben
+- **rsync-Dateiliste nicht mehr im RAM.** Die Liste der geänderten Dateien je Lauf
+  (`--log-file`) lag in `/tmp/rsync_itemized.log` – auf dem ZFS-Host ein tmpfs,
+  also Arbeitsspeicher: nach dem Wochenlauf vom 24.12. 385 MB, früher bis 1,5 GB,
+  jeweils bis zum nächsten Lauf. Jetzt unter `/var/log/offsite-backup/`
+  (`rsync_itemized_<Zeit>.log`, eine Datei je Etappe), nach dem Lauf mit gzip
+  komprimiert, nach 35 Tagen gelöscht (`RSYNC_LOG_DAYS`). Der alte Ort wird beim
+  nächsten Lauf geräumt.
+
 ## 1.21.1 - 2026-12-22
 
 ### Behoben
