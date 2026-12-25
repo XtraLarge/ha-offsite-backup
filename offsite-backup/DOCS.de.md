@@ -250,6 +250,8 @@ Scheitert der Start, wird alles Angelegte wieder entfernt.
 6. ZFS-Snapshots wieder löschen
 7. Storage-Box-Snapshot via API erstellen (`Snap_YYYY-MM-DD`)
 
+Die Liste der geänderten Dateien jedes Laufs (rsync `--log-file`) liegt unter `/var/log/offsite-backup/rsync_itemized_<Zeit>.log` (eine Datei je Etappe), wird nach dem Lauf mit gzip komprimiert und nach 35 Tagen gelöscht. Bis 1.21.1 lag sie in `/tmp` – auf Proxmox ein tmpfs, also Arbeitsspeicher.
+
 > Welche Quellen gesichert werden, steuert die Option `backup_sources` – siehe das `backup_sources`-Konzept in der [README](../README.md). Frühere Versionen hatten die drei rsync-Ziele fest verdrahtet; seit 1.3.0 ist die Liste konfigurierbar.
 
 ### Retry-Logik
